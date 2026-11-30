@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 490" role="img" aria-labelledby="title desc">
+<title id="title">Repeat eligibility on a four-second group grid</title>
+<desc id="desc">Illustrative model after the first notification. Group checks occur every four seconds. A seven-second repeat becomes eligible at eight-second steps and an eleven-second repeat at twelve-second steps. Actual receive timing varies.</desc>
+<rect width="1200" height="490" fill="#102034"/>
+<g font-family="DejaVu Sans" fill="#f4f7fb">
+<text x="38" y="48" font-size="27" font-weight="bold">Repeat eligibility on a 4-second group grid</text>
+<text x="38" y="84" font-size="18" fill="#bed0e4">Illustrative model: 0 = first notification. Actual receive timing varies.</text>
+<line x1="300" y1="116" x2="300" y2="377" stroke="#405570" stroke-dasharray="4 6"/>
+<text x="300" y="407" font-size="20" text-anchor="middle">0s</text>
+<line x1="432" y1="116" x2="432" y2="377" stroke="#405570" stroke-dasharray="4 6"/>
+<text x="432" y="407" font-size="20" text-anchor="middle">4s</text>
+<line x1="564" y1="116" x2="564" y2="377" stroke="#405570" stroke-dasharray="4 6"/>
+<text x="564" y="407" font-size="20" text-anchor="middle">8s</text>
+<line x1="696" y1="116" x2="696" y2="377" stroke="#405570" stroke-dasharray="4 6"/>
+<text x="696" y="407" font-size="20" text-anchor="middle">12s</text>
+<line x1="828" y1="116" x2="828" y2="377" stroke="#405570" stroke-dasharray="4 6"/>
+<text x="828" y="407" font-size="20" text-anchor="middle">16s</text>
+<line x1="960" y1="116" x2="960" y2="377" stroke="#405570" stroke-dasharray="4 6"/>
+<text x="960" y="407" font-size="20" text-anchor="middle">20s</text>
+<line x1="1092" y1="116" x2="1092" y2="377" stroke="#405570" stroke-dasharray="4 6"/>
+<text x="1092" y="407" font-size="20" text-anchor="middle">24s</text>
+<text x="38" y="162" font-size="22">Group checks</text>
+<line x1="300" y1="155" x2="1092" y2="155" stroke="#61748a" stroke-width="3"/>
+<circle cx="300" cy="155" r="10" fill="#b7c9dd"/>
+<circle cx="432" cy="155" r="10" fill="#b7c9dd"/>
+<circle cx="564" cy="155" r="10" fill="#b7c9dd"/>
+<circle cx="696" cy="155" r="10" fill="#b7c9dd"/>
+<circle cx="828" cy="155" r="10" fill="#b7c9dd"/>
+<circle cx="960" cy="155" r="10" fill="#b7c9dd"/>
+<circle cx="1092" cy="155" r="10" fill="#b7c9dd"/>
+<text x="38" y="252" font-size="22">Repeat 7s → 8s</text>
+<line x1="300" y1="245" x2="1092" y2="245" stroke="#61748a" stroke-width="3"/>
+<circle cx="300" cy="245" r="10" fill="#f8bb66"/>
+<circle cx="564" cy="245" r="10" fill="#f8bb66"/>
+<circle cx="828" cy="245" r="10" fill="#f8bb66"/>
+<circle cx="1092" cy="245" r="10" fill="#f8bb66"/>
+<text x="38" y="342" font-size="22">Repeat 11s → 12s</text>
+<line x1="300" y1="335" x2="1092" y2="335" stroke="#61748a" stroke-width="3"/>
+<circle cx="300" cy="335" r="10" fill="#68d9c5"/>
+<circle cx="696" cy="335" r="10" fill="#68d9c5"/>
+<circle cx="1092" cy="335" r="10" fill="#68d9c5"/>
+<text x="38" y="455" font-size="18" fill="#bed0e4">Unchanged firing groups; no retries, restarts, new members or recoveries.</text>
+</g></svg>
