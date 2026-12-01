@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="520" viewBox="0 0 1200 520" role="img" aria-labelledby="title desc">
+<title id="title">Recovery waits for the next group opportunity</title>
+<desc id="desc">Idealized model: first firing notification at zero, explicit resolution near one second, recovery at the two-second opportunity for the short route and the twelve-second opportunity for the long route. Actual receipt timestamps vary.</desc>
+<rect width="1200" height="520" rx="20" fill="#101b2b"/>
+<g font-family="DejaVu Sans,sans-serif" fill="#f1f5f9">
+<text x="48" y="55" font-size="28" font-weight="bold">Recovery follows the group timer</text>
+<text x="48" y="89" font-size="18" fill="#b8c9dc">Idealized model · zero = first firing notification · repeat interval = one hour</text>
+<text x="48" y="170" font-size="21" font-weight="bold">Short route</text>
+<text x="48" y="199" font-size="18" fill="#b8c9dc">group interval: 2s</text>
+<text x="48" y="294" font-size="21" font-weight="bold">Long route</text>
+<text x="48" y="323" font-size="18" fill="#b8c9dc">group interval: 12s</text>
+<g stroke="#5c718c" stroke-width="3">
+<path d="M310 180 H1110 M310 304 H1110"/>
+<path d="M310 170 V190 M437 170 V190 M564 170 V190 M691 170 V190 M818 170 V190 M945 170 V190 M1072 170 V190 M310 294 V314 M1072 294 V314"/>
+</g>
+<path d="M373.5 125 V350" stroke="#f4bd69" stroke-width="2" stroke-dasharray="7 6"/>
+<g fill="#76c9ff"><circle cx="310" cy="180" r="8"/><circle cx="310" cy="304" r="8"/></g>
+<g fill="#6ee7b7"><circle cx="437" cy="180" r="11"/><circle cx="1072" cy="304" r="11"/></g>
+<text x="456" y="151" font-size="19" fill="#6ee7b7">Recovery</text>
+<text x="1090" y="267" text-anchor="end" font-size="19" fill="#6ee7b7">Recovery</text>
+<g font-size="17" text-anchor="middle" fill="#b8c9dc">
+<text x="310" y="382">0s</text><text x="437" y="382">2s</text><text x="564" y="382">4s</text><text x="691" y="382">6s</text><text x="818" y="382">8s</text><text x="945" y="382">10s</text><text x="1072" y="382">12s</text>
+</g>
+<text x="390" y="423" font-size="19" fill="#f4bd69">Resolution submitted near 1s</text>
+<text x="48" y="477" font-size="18" fill="#b8c9dc">Ticks show processing opportunities; green dots show the modeled recovery notification.</text>
+<text x="48" y="504" font-size="16" fill="#b8c9dc">This is not a measured timeline or a guarantee of exact webhook delivery times.</text>
+</g>
+</svg>
