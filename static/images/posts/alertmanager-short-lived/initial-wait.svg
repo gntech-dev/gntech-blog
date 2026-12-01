@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="580" viewBox="0 0 1200 580" role="img" aria-labelledby="title desc">
+<title id="title">Three independent groups share a working receiver</title>
+<desc id="desc">Idealized timeline relative to initial submission. Short resolves at two seconds before a ten-second initial wait and produces no message through fourteen seconds. Control fires at one second and recovers at three. Survivor fires at ten seconds, is then resolved by the sender, and recovers at twelve.</desc>
+<rect width="1200" height="580" rx="20" fill="#101b2b"/>
+<g font-family="DejaVu Sans,sans-serif" fill="#f1f5f9">
+<text x="45" y="52" font-size="28" font-weight="bold">Three groups, one receiver</text>
+<text x="45" y="87" font-size="18" fill="#b8c9dc">Illustrative model · fresh starts · separate groups · not a measured timeline</text>
+<g stroke="#586f89" stroke-width="3"><path d="M300 170 H1120 M300 285 H1120 M300 400 H1120"/></g>
+<g font-size="21" font-weight="bold"><text x="45" y="163">Short</text><text x="45" y="278">Control</text><text x="45" y="393">Survivor</text></g>
+<g font-size="17" fill="#b8c9dc"><text x="45" y="191">initial wait: 10s</text><text x="45" y="306">initial wait: 1s</text><text x="45" y="421">initial wait: 10s</text></g>
+<path d="M300 170 H417" stroke="#f4bd69" stroke-width="6"/>
+<path d="M417 170 H1120" stroke="#9baec4" stroke-width="3" stroke-dasharray="8 7"/>
+<text x="540" y="151" font-size="19" fill="#cdd9e8">No webhook message through the observation window</text>
+<g fill="#76c9ff"><circle cx="358.6" cy="285" r="10"/><circle cx="885.7" cy="400" r="10"/></g>
+<g fill="#6ee7b7"><circle cx="475.7" cy="285" r="10"/><circle cx="1002.9" cy="400" r="10"/></g>
+<g stroke="#f4bd69" stroke-width="3"><path d="M410 163 L424 177 M410 177 L424 163 M410 278 L424 292 M410 292 L424 278 M896 393 L910 407 M896 407 L910 393"/></g>
+<text x="337" y="247" font-size="17" fill="#76c9ff">Firing</text><text x="477" y="247" font-size="17" fill="#6ee7b7">Recovery</text>
+<text x="835" y="361" font-size="17" fill="#76c9ff">Firing</text><text x="1002" y="361" font-size="17" fill="#6ee7b7">Recovery</text>
+<g font-size="17" text-anchor="middle" fill="#b8c9dc"><text x="300" y="467">0s</text><text x="417.1" y="467">2s</text><text x="534.3" y="467">4s</text><text x="651.4" y="467">6s</text><text x="768.6" y="467">8s</text><text x="885.7" y="467">10s</text><text x="1002.9" y="467">12s</text><text x="1120" y="467">14s</text></g>
+<text x="45" y="518" font-size="18" fill="#f4bd69">Amber crosses: sender resolves short/control near 2s, and survivor after its first message.</text>
+<text x="45" y="552" font-size="17" fill="#b8c9dc">Blue/green dots: webhook firing/recovery. Actual processing and receipt times vary.</text>
+</g>
+</svg>
