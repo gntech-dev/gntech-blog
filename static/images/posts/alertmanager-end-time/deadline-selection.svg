@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="540" viewBox="0 0 1200 540" role="img" aria-labelledby="title desc">
+<title id="title">Select the alert expiry deadline</title>
+<desc id="desc">For the valid API inputs in this lab, a supplied end time is retained. When the field is omitted, Alertmanager assigns a deadline using server current time plus resolve_timeout. Expiry state and notification delivery are separate.</desc>
+<defs><marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto"><path d="M0 0 L10 5 L0 10Z" fill="#8ba5c4"/></marker></defs>
+<rect width="1200" height="540" rx="20" fill="#101b2b"/>
+<g font-family="DejaVu Sans,sans-serif" fill="#f1f5f9">
+<text x="45" y="52" font-size="28" font-weight="bold">Select the deadline before measuring delivery</text>
+<text x="45" y="88" font-size="18" fill="#b8c9dc">Lab inputs: valid explicit timestamp or omitted field · not a measured timeline</text>
+<path d="M600 120 L900 215 L600 310 L300 215Z" fill="#20334c" stroke="#76c9ff" stroke-width="2"/>
+<g text-anchor="middle" font-size="24"><text x="600" y="205">Valid endsAt</text><text x="600" y="239">supplied?</text></g>
+<g stroke="#8ba5c4" stroke-width="3" fill="none" marker-end="url(#arrow)"><path d="M300 215 H270 V342"/><path d="M900 215 H930 V342"/></g>
+<text x="211" y="281" font-size="21" fill="#76c9ff">Yes</text><text x="948" y="281" font-size="21" fill="#f4bd69">No</text>
+<rect x="50" y="350" width="450" height="92" rx="12" fill="#20334c" stroke="#76c9ff"/>
+<rect x="700" y="350" width="450" height="92" rx="12" fill="#20334c" stroke="#f4bd69"/>
+<g text-anchor="middle" font-size="23"><text x="275" y="389">Keep the supplied</text><text x="275" y="421">end time</text><text x="925" y="389">Assign server now</text><text x="925" y="421">+ resolve_timeout</text></g>
+<text x="45" y="488" font-size="19" fill="#b8c9dc">Expiry changes alert state. Group processing and receiver delivery are separate stages.</text>
+<text x="45" y="520" font-size="17" fill="#b8c9dc">The lab manually resolves the explicit alert before its original deadline.</text>
+</g>
+</svg>
