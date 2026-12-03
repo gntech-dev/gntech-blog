@@ -1,275 +1,168 @@
 ---
-title: "Detect a Missing Metric While the Exporter Is Still Up"
-description: "Use per-target PromQL matching to detect an absent retry outcome counter without confusing zero values, failed scrapes or healthy peers."
-date: 2026-11-22T18:00:00-04:00
+title: Alert When a Healthy Node Exporter Stops Publishing Required Metrics
+description: Distinguish an unreachable exporter, a missing metric and a removed target, then load and test actionable
+  Prometheus rules against Node Exporter.
+date: 2026-11-22 18:00:00-04:00
 draft: false
 ShowToc: true
-tags: [prometheus, monitoring, alerting, reliability]
-keywords: [missing application metric, PromQL unless, exporter up metric missing, target matching]
-summary: "A metric-presence rule with eight offline test groups, including two targets and deliberate matching regressions."
+tags:
+- prometheus
+- monitoring
+- alerting
+- reliability
+keywords:
+- missing application metric
+- PromQL unless
+- exporter up metric missing
+- target matching
+summary: Distinguish an unreachable exporter, a missing metric and a removed target, then load and test actionable
+  Prometheus rules against Node Exporter.
 cover:
-  image: "/images/posts/metric-presence/featured.webp"
-  alt: "Two blue glass spheres and an empty central recess in a wooden tray beside a green beacon and homelab server."
-  caption: "AI-generated conceptual editorial artwork; not a monitoring dashboard."
+  image: /images/posts/metric-presence/featured.webp
+  alt: Two blue glass spheres and an empty central recess in a wooden tray beside a green beacon and homelab server.
+  caption: AI-generated conceptual editorial artwork; not a monitoring dashboard.
   relative: false
+lastmod: '2026-12-03T10:00:00-04:00'
 ---
 
-A successful scrape does not guarantee that every expected application metric is present. A worker can return HTTP successfully while an outcome counter disappears after a code change. If the remaining graphs show no failures, operators may mistake missing evidence for a healthy workload.
+An exporter can answer HTTP successfully while a collector stops exposing a metric your dashboard depends on. A graph with no failures may then mean missing evidence. This guide adds a per-target presence check to an existing Node Exporter job and verifies the difference between missing data and a down target.
 
-This standalone companion to the [GNTECH monitoring chapter](/posts/2026-11-05-gntech-infrastructure-part-11-monitoring/) adds a per-target metric-presence check. It focuses on a scrapeable exporter missing one expected series. Scrape failures, removed targets and retry exhaustion require their own checks.
+Use an existing supported Prometheus deployment scraping at least one Node Exporter, with Alertmanager and a tested notification destination. You need permission to change the Prometheus configuration and one disposable exporter target for the failure tests. The examples use a job named `linux` and the memory collector's `node_memory_MemAvailable_bytes` metric; confirm that this metric is expected on every selected Linux target before applying the rule.
 
-Preparation status: one rule and all 11 alert assertions across eight groups passed with checksum-verified promtool 3.5.0. Two deliberate query regressions were rejected. That version is a historical offline test baseline, not a production server recommendation; rerun with your deployed Prometheus tool version before rollout. No live Prometheus, exporter rollout or notification route was exercised.
+**Preparation:** the expressions and deployment steps were reviewed against official Prometheus/Node Exporter documentation. Live rule evaluation and notification delivery remain deployment acceptance work; no runtime result is claimed here.
 
-## 1. Define what must exist
+## Separate three failure modes
 
-The expected series is:
+| Observation | Meaning | Needed check |
+|---|---|---|
+| `up=0` | Configured target was not successfully scraped | Scrape failure rule |
+| `up=1`, required series absent | Endpoint responds but expected collector data is missing | Per-target metric presence rule |
+| No target series at all | Target removed or discovery/inventory changed | Explicit expected-target inventory |
+
+A zero sample is present data. Presence rules should not reject zero values. Scrape success means the exporter answered; it does not certify every application or collector. Keep the exporter accessible through the existing restricted monitoring path rather than publishing port 9100 to the internet.
+
+In the Prometheus query UI, inspect both:
 
 ```promql
-gntech_tx_requests_finished_total{job="retry-metrics-lab",outcome="exhausted"}
+up{job="linux"}
 ```
 
-It counts logical requests that consumed their retry budget. Each target should export the exhausted outcome even when its value is zero. Initialize known outcome labels at startup instead of waiting for the first failure to create them.
-
-| Observed target state | Meaning for this rule |
-| --- | --- |
-| `up = 1`, expected metric has value 0 | Present and quiet; no presence alert. |
-| `up = 1`, expected metric absent | Presence alert becomes pending, then firing after its delay. |
-| `up = 0` | Excluded; investigate the scrape-failure alert. |
-| No current `up` series | Excluded; investigate expected-target inventory separately. |
-
-The rule checks presence, not counter progress, freshness inside an exporter cache, valid numeric values or business success. A present but stuck counter needs a different signal. A surviving `committed` outcome does not satisfy the contract for the `exhausted` outcome.
-
-## 2. Install an offline test tool
-
-Use Linux x86-64 with Bash, curl, tar and sha256sum. Create a fresh directory; only `promtool` will be extracted and no server will start.
-
-```bash
-mkdir metric-presence-lab
-cd metric-presence-lab
-mkdir bin
-(
-  set -euo pipefail
-  cd bin
-  version=3.5.0
-  archive="prometheus-${version}.linux-amd64.tar.gz"
-  release="https://github.com/prometheus/prometheus/releases/download/v${version}"
-  curl --fail --location --retry 3 "$release/$archive" -o "$archive"
-  curl --fail --location --retry 3 "$release/sha256sums.txt" -o sha256sums.txt
-  awk -v file="$archive" '$2 == file { print; found = 1 } END { if (!found) exit 1 }' \
-    sha256sums.txt > selected-checksum.txt
-  sha256sum --check selected-checksum.txt
-  tar -xzf "$archive" --strip-components=1 "prometheus-${version}.linux-amd64/promtool"
-  ./promtool --version
-)
+```promql
+node_memory_MemAvailable_bytes{job="linux"}
 ```
 
-Continue after the checksum check succeeds. Preserve its output and the tool version with the test result.
+Verify the actual `job` and `instance` labels in your server. Do not copy `instance` labels from an unrelated dashboard. If a target has unusual platform behavior or intentionally disables the collector, exclude it explicitly or use a different expected metric for that target group.
 
-## 3. Match the metric to its own target
+## Save complete operational rules
 
-Save as `alerts.yml`:
+Save as `rules/linux-metric-health.yml` in a directory already loaded by `rule_files`:
 
 ```yaml
 groups:
-- name: retry-metric-presence
-  interval: 1m
-  rules:
-  - alert: RetryOutcomeMetricMissing
-    expr: |
-      (up{job="retry-metrics-lab"} == 1)
-      unless on (job, instance)
-      gntech_tx_requests_finished_total{job="retry-metrics-lab",outcome="exhausted"}
-    for: 2m
-    labels:
-      severity: warning
-    annotations:
-      summary: Expected retry outcome metric missing
+  - name: linux-metric-health
+    rules:
+      - alert: LinuxExporterDown
+        expr: up{job="linux"} == 0
+        for: 2m
+        labels:
+          severity: warning
+          service: linux-monitoring
+        annotations:
+          summary: "Node Exporter cannot be scraped"
+          description: "Check the instance label, exporter service and monitoring path."
+      - alert: LinuxMemoryMetricMissing
+        expr: |
+          (up{job="linux"} == 1)
+          unless on (job, instance)
+          node_memory_MemAvailable_bytes{job="linux"}
+        for: 5m
+        labels:
+          severity: warning
+          service: linux-monitoring
+        annotations:
+          summary: "Expected memory metric is missing from a healthy scrape"
+          description: "Inspect the exporter collector configuration and metric relabeling."
 ```
 
-Read the expression in two parts. First, `up == 1` filters the left side down to successfully scraped targets. Then `unless on (job, instance)` removes every left-side target with a matching expected metric. Targets left over are the ones missing that metric. Additional application labels on the metric do not prevent the target-level match.
+`unless on (job, instance)` keeps each healthy scrape target only when that same target has no matching metric. Matching on `job` alone would allow one healthy peer to hide another host's missing data. `== 1` filters healthy targets; `== bool 1` instead retains zero-valued elements and is unsuitable for this left-hand set.
 
-Keep both `job` and `instance` in the matching key. If worker A exports the metric and worker B does not, matching on job alone allows A to hide B's missing series. In a federated or multi-cluster query layer, include the additional labels needed to identify the same target unambiguously on both sides.
+The presence check intentionally says nothing when a target has been removed from discovery: without an expected inventory, Prometheus cannot infer which disappeared target was still supposed to exist.
 
-Do not change the filter to `up == bool 1`. Boolean comparison keeps false results as zero-valued vector elements. `unless` operates on presence of matching elements, not whether their values are nonzero. An alert expression can therefore still return a zero-valued element for a down target and count as active.
+## Add an explicit inventory check for a critical target
 
-The two-minute `for` is a lab delay. Choose a production delay that allows expected startup behavior without hiding persistent instrumentation failures. Detection also depends on scrape/evaluation intervals and series staleness; it is not a guaranteed two minutes from the underlying code defect.
-
-## 4. Test zero, disappearance and a healthy peer
-
-Save as `tests.yml`. The samples use one-minute intervals. `1+0x8` means an initial 1 followed by eight additional unchanged samples. `stale` ends current series presence explicitly; `_` supplies a missing sample.
+For a fixed critical host, add a rule using its **actual scrape instance**, for example:
 
 ```yaml
-rule_files:
-- alerts.yml
-evaluation_interval: 1m
-tests:
-- name: zero is present
-  interval: 1m
-  input_series:
-  - series: up{job="retry-metrics-lab",instance="127.0.0.1:9815"}
-    values: 1+0x8
-  - series: gntech_tx_requests_finished_total{job="retry-metrics-lab",instance="127.0.0.1:9815",outcome="exhausted"}
-    values: 0+0x8
-  alert_rule_test:
-  - eval_time: 3m
-    alertname: RetryOutcomeMetricMissing
-    exp_alerts: []
-- name: missing from startup
-  interval: 1m
-  input_series:
-  - series: up{job="retry-metrics-lab",instance="127.0.0.1:9815"}
-    values: 1+0x8
-  alert_rule_test:
-  - eval_time: 1m
-    alertname: RetryOutcomeMetricMissing
-    exp_alerts: []
-  - eval_time: 2m
-    alertname: RetryOutcomeMetricMissing
-    exp_alerts:
-    - exp_labels:
-        job: retry-metrics-lab
-        instance: 127.0.0.1:9815
-        severity: warning
-      exp_annotations:
-        summary: Expected retry outcome metric missing
-- name: metric disappears then returns
-  interval: 1m
-  input_series:
-  - series: up{job="retry-metrics-lab",instance="127.0.0.1:9815"}
-    values: 1+0x8
-  - series: gntech_tx_requests_finished_total{job="retry-metrics-lab",instance="127.0.0.1:9815",outcome="exhausted"}
-    values: 0 stale _ _ 0+0x4
-  alert_rule_test:
-  - eval_time: 2m
-    alertname: RetryOutcomeMetricMissing
-    exp_alerts: []
-  - eval_time: 3m
-    alertname: RetryOutcomeMetricMissing
-    exp_alerts:
-    - exp_labels:
-        job: retry-metrics-lab
-        instance: 127.0.0.1:9815
-        severity: warning
-      exp_annotations:
-        summary: Expected retry outcome metric missing
-  - eval_time: 4m
-    alertname: RetryOutcomeMetricMissing
-    exp_alerts: []
-- name: one healthy peer cannot hide the missing target
-  interval: 1m
-  input_series:
-  - series: up{job="retry-metrics-lab",instance="127.0.0.1:9815"}
-    values: 1+0x8
-  - series: up{job="retry-metrics-lab",instance="127.0.0.1:9816"}
-    values: 1+0x8
-  - series: gntech_tx_requests_finished_total{job="retry-metrics-lab",instance="127.0.0.1:9815",outcome="exhausted"}
-    values: 0+0x8
-  alert_rule_test:
-  - eval_time: 2m
-    alertname: RetryOutcomeMetricMissing
-    exp_alerts:
-    - exp_labels:
-        job: retry-metrics-lab
-        instance: 127.0.0.1:9816
-        severity: warning
-      exp_annotations:
-        summary: Expected retry outcome metric missing
-- name: down target is handled elsewhere
-  interval: 1m
-  input_series:
-  - series: up{job="retry-metrics-lab",instance="127.0.0.1:9815"}
-    values: 0+0x8
-  alert_rule_test:
-  - eval_time: 3m
-    alertname: RetryOutcomeMetricMissing
-    exp_alerts: []
-- name: removed target is handled by inventory
-  interval: 1m
-  input_series:
-  - series: up{job="retry-metrics-lab",instance="127.0.0.1:9815"}
-    values: 1 stale _x7
-  alert_rule_test:
-  - eval_time: 3m
-    alertname: RetryOutcomeMetricMissing
-    exp_alerts: []
-- name: another outcome is insufficient
-  interval: 1m
-  input_series:
-  - series: up{job="retry-metrics-lab",instance="127.0.0.1:9815"}
-    values: 1+0x8
-  - series: gntech_tx_requests_finished_total{job="retry-metrics-lab",instance="127.0.0.1:9815",outcome="committed"}
-    values: 0+0x8
-  alert_rule_test:
-  - eval_time: 2m
-    alertname: RetryOutcomeMetricMissing
-    exp_alerts:
-    - exp_labels:
-        job: retry-metrics-lab
-        instance: 127.0.0.1:9815
-        severity: warning
-      exp_annotations:
-        summary: Expected retry outcome metric missing
-- name: extra application labels still match the target
-  interval: 1m
-  input_series:
-  - series: up{job="retry-metrics-lab",instance="127.0.0.1:9815"}
-    values: 1+0x8
-  - series: gntech_tx_requests_finished_total{job="retry-metrics-lab",instance="127.0.0.1:9815",outcome="exhausted",operation="write"}
-    values: 0+0x8
-  alert_rule_test:
-  - eval_time: 3m
-    alertname: RetryOutcomeMetricMissing
-    exp_alerts: []
+- alert: CriticalLinuxTargetMissing
+  expr: absent(up{job="linux", instance="node-a.example.com:9100"})
+  for: 5m
+  labels:
+    severity: warning
+    service: linux-monitoring
+  annotations:
+    summary: "Expected Linux target is absent from monitoring"
+    description: "Review discovery and target inventory before treating the host as healthy."
 ```
 
-| Fixture | Expected result |
-| --- | --- |
-| Zero counter present | No presence alert. |
-| Missing at startup | No firing at 1m; firing at 2m. |
-| Metric disappears, then returns | Pending at 2m, firing at 3m, clear at 4m. |
-| A present, B missing | Only B fires; A cannot satisfy B's contract. |
-| Target down | No presence alert; scrape health is separate. |
-| Target removed | No presence alert; expected-target inventory is separate. |
-| Only another outcome exists | Alert still fires for the missing exhausted outcome. |
-| Extra application label exists | Presence still matches by target. |
+This is another entry under the same group's `rules` list. A configured but unreachable host still has `up=0`, so it belongs to the first alert instead. For a dynamic estate, maintain expected inventory in your provisioning/service-discovery system and design the matching contract there; a single broad `absent(up{job="linux"})` only detects loss of the entire job.
 
-The `exp_alerts: []` checks mean no firing alert at that evaluation. The later positive checks distinguish a pending delay from a rule that never fires. Expected target labels and annotations are checked as well.
+## Validate and load the real configuration
 
-The explicit stale samples make disappearance timing deterministic. A live missing scrape or service-discovery removal may have different lookback/staleness timing. Do not interpret an isolated underscore as immediate proof that a series has vanished from all instant queries.
-
-## 5. Run the suite and check its sensitivity
+Back up the known-good rule and Prometheus configuration. Check that your complete `prometheus.yml` includes a rule-file glob covering this directory. With native binaries:
 
 ```bash
-./bin/promtool check rules alerts.yml
-./bin/promtool test rules tests.yml
+promtool check rules rules/linux-metric-health.yml
+promtool check config prometheus.yml
 ```
 
-Expect one validated rule and a successful test run. The suite has 11 alert assertions across eight groups. Synthetic timestamps let the tests run without waiting for the full evaluation durations in real time.
+For the Compose monitoring deployment, use matching binaries from its selected image:
 
-Back up `alerts.yml`, then try each deliberate regression separately:
+```bash
+docker compose run --rm --no-deps --entrypoint /bin/promtool \
+  prometheus check config /etc/prometheus/prometheus.yml
+docker compose restart prometheus
+docker compose logs --since 5m prometheus
+```
 
-1. Replace `on (job, instance)` with `on (job)`. The two-target case should fail because the missing target is hidden by its healthy peer.
-2. Restore the file, then replace `== 1` with `== bool 1`. The down-target case should fail because a zero-valued left-side element remains eligible.
+In Prometheus's Rules page, require the group to appear without evaluation errors. In Alertmanager, confirm that `service=linux-monitoring` follows a route to the intended test receiver. A valid rule file does not prove its labels match your targets or that a person receives the notification.
 
-Restore the original rule and require a passing run again. Keep expected results tied to the intended contract; do not rewrite them merely to silence a regression.
+## Exercise the states on one disposable target
 
-## 6. Investigate a real firing alert
+First record healthy queries for the chosen target and a healthy peer. The memory metric should exist, and neither failure rule should be firing after startup settles.
 
-Check that the alert labels identify the intended target. Compare its current `up` series, the exporter response and the ingested application metric with the exact expected outcome label. Check whether a release changed the metric name or label values. A valid zero is a useful observation; an absent series is not equivalent to zero.
+To test the **presence** rule without breaking the exporter, add this entry under the existing `linux` scrape job's `metric_relabel_configs`, substituting the exact test instance:
 
-Retain known low-cardinality outcome labels in the exporter. In the Python client, calling a labeled counter's `.labels(outcome="exhausted")` creates that child at zero before a failure occurs. Keep request IDs and arbitrary error strings out of metric labels.
+```yaml
+- source_labels: [instance, __name__]
+  separator: ";"
+  regex: 'node-a\.example\.com:9100;node_memory_MemAvailable_bytes'
+  action: drop
+```
 
-Before enabling notifications, validate the complete Prometheus configuration, load the reviewed rule in an isolated monitoring environment, and verify a controlled metric-loss/restoration transition through the intended notification route. The offline suite validates these expression semantics and fixtures; it does not validate the live scrape path or operator delivery.
+Merge it with any existing relabel configuration; do not replace other policies. Validate and reload/restart Prometheus. After subsequent scrapes, require `up=1` for the target while that target's memory series is absent. Wait through the five-minute pending period and verify the warning **identifies only that instance**. Confirm its peer remains healthy. Restore the relabel configuration and require fresh memory samples and a resolved notification.
 
-Retain a preceding reviewed rule and fixture set for rollback. Restore that pair through your normal configuration process and revalidate before reload. This offline lab changes no running service; remove its directory after preserving the test report if it is no longer needed.
+For the **scrape failure** test, stop the disposable Node Exporter service through its normal service manager. Expect `up=0` and `LinuxExporterDown`; the metric-presence rule should not newly fire for a down target. Restart the exporter and verify recovery.
 
-## References
+Finally, temporarily remove the disposable fixed target from the scrape configuration to test its explicit inventory rule, then restore it. Do not perform this test on a production target just to generate a screenshot. Record firing/recovery receipts and final target configuration for each case.
 
-Official documentation reviewed November 22, 2026:
+## Investigate the cause before changing the expectation
+
+| Missing metric cause | Evidence |
+|---|---|
+| Collector disabled | Exporter command-line flags/service definition |
+| Collector failure | Node Exporter logs and collector success metrics |
+| Series dropped by ingestion policy | `metric_relabel_configs` and upstream federation/remote-write policy |
+| Renamed/changed metric after upgrade | Selected release notes and raw `/metrics` output |
+| Wrong target label | Prometheus Targets page and service-discovery/relabel result |
+
+Use a read-only request to the exporter's `/metrics` from the monitoring host to distinguish exporter output from ingestion filtering. Do not disable the alert simply because a graph is empty. If the expected metric contract changes intentionally, update the rule, dashboards and acceptance tests together.
+
+On failure, restore the previous configuration and rule files, validate, apply through the same deployment path and confirm the expected targets return. Remove the test relabel rule before considering the task complete. Repeat the check after exporter upgrades and discovery changes.
+
+## Official references
 
 - [PromQL set operators and vector matching](https://prometheus.io/docs/prometheus/latest/querying/operators/)
-- [Avoiding missing metrics](https://prometheus.io/docs/practices/instrumentation/)
-- [Alert expression elements and pending delays](https://prometheus.io/docs/prometheus/latest/configuration/alerting_rules/)
-- [Rule unit-test samples and expectations](https://prometheus.io/docs/prometheus/latest/configuration/unit_testing_rules/)
-- [Series staleness and lookback](https://prometheus.io/docs/prometheus/latest/querying/basics/)
-- [Python client label initialization](https://prometheus.github.io/client_python/instrumenting/labels/)
+- [Prometheus absent function](https://prometheus.io/docs/prometheus/latest/querying/functions/)
+- [Scrape configuration and metric relabeling](https://prometheus.io/docs/prometheus/latest/configuration/configuration/)
+- [Rule lifecycle](https://prometheus.io/docs/prometheus/latest/configuration/alerting_rules/)
+- [Node Exporter collectors and configuration](https://github.com/prometheus/node_exporter)
