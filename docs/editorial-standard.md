@@ -61,6 +61,12 @@ Keep existing published URLs. Run the required metadata, unit, normal/draft Hugo
 
 ## Queue reset
 
+The implementation status and canonical practical tutorial PRs are tracked in
+[tutorial-rewrite-status.md](tutorial-rewrite-status.md). Continue those branches;
+do not reopen the retired micro-topic sequence or create duplicate replacement
+articles while their core tutorial remains unfinished. A completed written
+rewrite and a runtime-verified deployment are separate states.
+
 The [December 3 review](pr-quality-review-2026-12-03.md) covers PRs #73–#119. Its dispositions are proposals for editorial work, not permission to close, delete or merge PRs automatically. Prioritize the relevant existing tutorial rewrites. Consolidation must preserve useful source/assets and explain which PRs it supersedes. Preserve the already-published #76 URL.
 
 The replacement slate is a set of candidate commissions, not a requirement to duplicate existing coverage or endorse unverified current software versions. Recheck overlap and sources before drafting.
