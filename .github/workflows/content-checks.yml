@@ -58,6 +58,9 @@ jobs:
       - name: Test publication guard
         run: python -m unittest discover -s tools -p test_publication.py -v
 
+      - name: Test PBS monitoring companion files
+        run: python -m unittest discover -s examples/pbs-monitoring -p 'test_*.py' -v
+
       - name: Check changed article publication and covers
         shell: bash
         run: |

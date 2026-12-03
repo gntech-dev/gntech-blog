@@ -1,124 +1,203 @@
 ---
-title: "Monitor the Age of an Off-Site Proxmox Backup Snapshot"
-description: "Query the recovery datastore directly and distinguish an old snapshot, a missing group, and a failed PBS query."
-date: 2026-11-13T00:00:00-04:00
+title: Monitor Off-Site PBS Freshness and the Last Verified Restore
+description: Install a scoped PBS inventory collector with a systemd timer, alert separately on missing or stale
+  backups, and track verified restore evidence.
+date: 2026-11-13 00:00:00-04:00
 draft: false
 ShowToc: true
-tags: [proxmox, backup, monitoring, disaster-recovery]
-keywords: [PBS off-site snapshot age, Proxmox Backup monitoring, node exporter textfile]
-summary: "Replace the synthetic timestamp from the monitoring lab with evidence from the PBS recovery destination."
+tags:
+- proxmox
+- backup
+- monitoring
+- disaster-recovery
+keywords:
+- PBS off-site snapshot age
+- Proxmox Backup monitoring
+- node exporter textfile
+summary: Install a scoped PBS inventory collector with a systemd timer, alert separately on missing or stale backups,
+  and track verified restore evidence.
 cover:
-  image: "/images/posts/pbs-offsite-snapshot-age/featured.webp"
-  alt: "An analog clock beside a backup appliance on a warmly lit workbench."
-  caption: "AI-generated editorial artwork."
+  image: /images/posts/pbs-offsite-snapshot-age/featured.webp
+  alt: An analog clock beside a backup appliance on a warmly lit workbench.
+  caption: AI-generated editorial artwork.
   relative: false
+lastmod: '2026-12-03T10:00:00-04:00'
 ---
 
-When a sync job finishes successfully, it tells you how the job ran. The question during recovery is how recent the newest snapshot for a particular guest is at the destination. A namespace mismatch or group filter can leave one guest behind while the job keeps reporting success.
+A sync task can succeed while a particular guest has no recent off-site backup. Monitor the destination's inventory directly and keep its result separate from the date of your last successful restore. Together these answer two different questions: how recent is the recoverable data, and when did an operator last prove the recovery path?
 
-[Part 11](/posts/2026-11-05-gntech-infrastructure-part-11-monitoring/) tests freshness alerts using a synthetic timestamp. This follow-up supplies a read-only collector for one expected group on the off-site PBS 4.2 datastore. It checks inventory age. Keep datastore verification, key retrieval and test restores in your recovery plan.
+This guide extends an existing PBS 4.2 recovery datastore and a Prometheus/Node Exporter monitoring setup. Use a Debian/Ubuntu monitoring host with systemd, Python 3 and the supported `proxmox-backup-client`. The collector checks one exact group; use distinct service/configuration/metric identities if expanding to more groups. Do not point several probes at the same output file.
 
-## 1. Query the recovery destination
+**Preparation:** the companion collector's parsing/output paths are tested with local fixtures. A real PBS query, systemd deployment, Prometheus scrape and restore still need integration validation. No off-site recovery is claimed by the fixture tests.
 
-Use a Linux monitoring host with the PBS client, Python 3 and Node Exporter. Enable Node Exporter's textfile collector with `--collector.textfile.directory` pointed at a directory that the collector account can write to and Node Exporter can read. Keep export access restricted to the monitoring network. Give the probe a dedicated PBS API token and grant the token and its parent user `DatastoreAudit` on the destination namespace. That role is for inventory access. Confirm it can list the expected group. Use a trusted TLS certificate or independently verify and configure `PBS_FINGERPRINT`.
+## Give inventory access, not restore access
 
-Set the following values under the account that will run the collector. Put only the token secret in the password file, readable by its owner only. Use a dedicated service environment so another PBS password variable cannot override it.
+At the **destination** PBS, create a local `monitor@pbs` user and a privilege-separated `inventory` API token. Grant both parent and token `DatastoreAudit` on the exact destination namespace. This allows inventory inspection without granting restore or prune authority. Keep the actual restore operator separate with its own scoped read role and independent encryption-key custody.
+
+Record the repository, namespace, expected group and trusted CA/fingerprint. The sample expects `vm/101` in namespace `from-primary`, datastore `offsite`. Confirm the token can list that exact group's snapshots. A permission error must remain a query failure; it must not be converted into an empty-but-successful inventory.
+
+## Install the companion collector and private configuration
+
+Download the complete [collector and test files from this tutorial's PR](https://github.com/gntech-dev/gntech-blog/tree/gntech/pbs-offsite-snapshot-age/examples/pbs-monitoring) to a review workspace, or use the matching files from a trusted repository checkout. Review them before installing. The collector uses a bounded subprocess timeout, validates inventory JSON and replaces one metric file atomically. It writes explicit failure status when querying fails instead of preserving a misleading healthy result.
+
+As root on the monitoring host:
 
 ```bash
-export PBS_REPOSITORY='monitor@pbs!snapshot-probe@pbs-recovery.example:offsite'
-export PBS_PASSWORD_FILE="$HOME/.config/pbs-monitor/token"
-export PBS_NAMESPACE='recovery'
-export PBS_EXPECTED_GROUP='vm/100'
-export PBS_TEXTFILE='/var/lib/node_exporter/textfile_collector/pbs_offsite.prom'
-
-proxmox-backup-client snapshot list --repository "$PBS_REPOSITORY" \
-  --ns "$PBS_NAMESPACE" --output-format json
+useradd --system --home-dir /nonexistent --shell /usr/sbin/nologin pbs-monitor
+install -d -o root -g root -m 0755 /opt/gntech/pbs-monitoring
+install -d -o root -g pbs-monitor -m 0750 /etc/pbs-monitoring
+install -d -o pbs-monitor -g pbs-monitor -m 0755 /var/lib/gntech-pbs-metrics
+install -o root -g root -m 0755 pbs-offsite-probe.py /opt/gntech/pbs-monitoring/
 ```
 
-Replace the example datastore, namespace and group. This example queries a named namespace. It lists the namespace and matches an exact group locally, so an empty successful response can be distinguished from a failed command.
+If the service account already exists, inspect and reuse it instead of rerunning `useradd`. The filename installed here is the supplied companion script, not a custom exporter you need to invent.
 
-## 2. Publish the newest snapshot and the probe result
+Create `/etc/pbs-monitoring/probe.env` with owner root and mode 0600:
 
-Save this as `pbs-offsite-probe.py`. It replaces one metric file atomically. On a failed query it emits the probe result and drops the snapshot sample, so an old metric line cannot stand in for a completed inventory query.
-
-```python
-import json
-import os
-from pathlib import Path
-import subprocess
-import tempfile
-import time
-
-destination = Path(os.environ["PBS_TEXTFILE"])
-group_type, group_id = os.environ["PBS_EXPECTED_GROUP"].split("/", 1)
-command = [
-    "proxmox-backup-client", "snapshot", "list",
-    "--repository", os.environ["PBS_REPOSITORY"],
-    "--ns", os.environ["PBS_NAMESPACE"], "--output-format", "json",
-]
-try:
-    result = subprocess.run(
-        command, check=True, capture_output=True, text=True, timeout=30
-    )
-    rows = json.loads(result.stdout)
-    if not isinstance(rows, list):
-        raise ValueError("expected a list")
-    timestamps = [
-        row["backup-time"] for row in rows
-        if row["backup-type"] == group_type and row["backup-id"] == group_id
-    ]
-    if any(
-        type(stamp) is not int or not 0 < stamp <= time.time() + 300
-        for stamp in timestamps
-    ):
-        raise ValueError("snapshot time invalid or more than five minutes ahead")
-except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError) as exc:
-    print(f"PBS inventory probe failed: {type(exc).__name__}")
-    metrics = ["gntech_pbs_offsite_query_success 0"]
-else:
-    metrics = [
-        "gntech_pbs_offsite_query_success 1",
-        f"gntech_pbs_offsite_group_present {int(bool(timestamps))}",
-    ]
-    if timestamps:
-        metrics.append(f"gntech_pbs_offsite_snapshot_timestamp_seconds {max(timestamps)}")
-
-metrics.append(f"gntech_pbs_offsite_probe_timestamp_seconds {int(time.time())}")
-with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False, mode="w") as output:
-    temporary = Path(output.name)
-    output.write("\n".join(metrics) + "\n")
-try:
-    temporary.chmod(0o644)
-    temporary.replace(destination)
-finally:
-    temporary.unlink(missing_ok=True)
+```ini
+PBS_REPOSITORY=monitor@pbs!inventory@pbs-recovery.example:offsite
+PBS_PASSWORD_FILE=/etc/pbs-monitoring/token
+PBS_NAMESPACE=from-primary
+PBS_EXPECTED_GROUP=vm/101
+PBS_TEXTFILE=/var/lib/gntech-pbs-metrics/pbs_offsite.prom
 ```
 
-Run `python3 pbs-offsite-probe.py` and inspect the metric file. Then schedule the same command every five minutes as the collector account, with the same environment and absolute paths. For systemd, set the repository, namespace, group and output path in an environment file and point `PBS_PASSWORD_FILE` to the separate token file. Keep the host clocks synchronized. The probe timestamp measures whether the script is still running, while the snapshot timestamp measures when PBS created the backup represented by the recovery point.
+Store only the token secret in `/etc/pbs-monitoring/token`, owned by `pbs-monitor`, mode 0600. Enter it through a hidden prompt or approved secret-management process. For self-signed PBS TLS, add the independently verified `PBS_FINGERPRINT` to the environment file; do not learn trust by bypassing certificate validation. Ensure no inherited `PBS_PASSWORD` overrides the intended file.
 
-## 3. Alert on separate failure modes
+Run the companion's fixture tests in your checkout with `python3 -m unittest -v test_pbs_offsite_probe.py`. These cover the data contract and failure output, not server access.
 
-Use these expressions in Prometheus alerting rules. Set `instance` to the actual Node Exporter scrape label. The example allows fifteen minutes for probe execution and thirty hours for a daily recovery point. Set the second threshold from your recovery objective, backup schedule and expected sync delay.
+## Schedule the query through systemd
 
-| Alert | PromQL expression |
-| --- | --- |
-| Probe missing or stopped | `absent(gntech_pbs_offsite_probe_timestamp_seconds{instance="recovery-monitor:9100"}) or (time() - gntech_pbs_offsite_probe_timestamp_seconds{instance="recovery-monitor:9100"} > 900)` |
-| Destination query failed | `gntech_pbs_offsite_query_success{instance="recovery-monitor:9100"} == 0` |
-| Expected group missing | `gntech_pbs_offsite_group_present{instance="recovery-monitor:9100"} == 0` |
-| Snapshot too old | `time() - gntech_pbs_offsite_snapshot_timestamp_seconds{instance="recovery-monitor:9100"} > 108000` |
+Save `/etc/systemd/system/gntech-pbs-inventory.service`:
 
-Use a short `for` interval if a transient scrape failure should page only after it persists. The probe alert also covers a stopped timer that leaves an old file behind. Check the exporter and timer first when that alert fires. A query failure points to TLS, credentials, permissions or reachability. A successful query with a missing group points to namespace, group visibility or sync selection. For an old recovery point, compare the source and destination timestamps to distinguish a stale source backup from delayed replication.
+```ini
+[Unit]
+Description=Collect one expected off-site PBS backup group
+After=network-online.target
+Wants=network-online.target
 
-## 4. Rehearse and restore
+[Service]
+Type=oneshot
+User=pbs-monitor
+Group=pbs-monitor
+EnvironmentFile=/etc/pbs-monitoring/probe.env
+ExecStart=/usr/bin/python3 /opt/gntech/pbs-monitoring/pbs-offsite-probe.py
+TimeoutStartSec=90s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/gntech-pbs-metrics
+```
 
-Use a separate lab metric file and a disposable namespace. First run with a visible group and compare the exported timestamp to the newest snapshot listed on the destination. Next change the expected group to a nonexistent ID, then use an invalid repository or credential, and finally stop the scheduled probe. Check that each case produces the corresponding signal. Temporarily lower the age threshold in the lab to exercise the stale-snapshot rule without deleting anything.
+Save `/etc/systemd/system/gntech-pbs-inventory.timer`:
 
-Restore the original lab settings and verify that the alert resolves after a successful poll. Finish by restoring a known file or test guest from the destination, as described in [Part 10](/posts/2026-11-04-gntech-infrastructure-part-10-backup-disaster-recovery/). Record that result alongside the inventory evidence.
+```ini
+[Unit]
+Description=Refresh off-site PBS inventory every minute
 
-## References
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=60s
+AccuracySec=5s
 
-- [Proxmox Backup Client usage and authentication](https://pbs.proxmox.com/docs/backup-client.html)
-- [PBS snapshot listing command](https://pbs.proxmox.com/docs/proxmox-backup-client/man1.html)
-- [PBS roles and token permissions](https://pbs.proxmox.com/docs/user-management.html)
+[Install]
+WantedBy=timers.target
+```
+
+Then validate and run:
+
+```bash
+systemd-analyze verify /etc/systemd/system/gntech-pbs-inventory.service \
+  /etc/systemd/system/gntech-pbs-inventory.timer
+systemctl daemon-reload
+systemctl start gntech-pbs-inventory.service
+cat /var/lib/gntech-pbs-metrics/pbs_offsite.prom
+systemctl enable --now gntech-pbs-inventory.timer
+systemctl list-timers gntech-pbs-inventory.timer
+```
+
+The service account owns only this probe's output directory. It cannot rewrite the installed collector or system unit. If a command times out or returns invalid JSON, the service exits unsuccessfully and the metric reports query failure; check its journal through an authorized administrator.
+
+## Expose the metric file through the existing exporter
+
+Configure Node Exporter's textfile collector to read `/var/lib/gntech-pbs-metrics`, preserving its existing listener and other required flags. On Debian's packaged service inspect `/etc/default/prometheus-node-exporter` and the unit before changing `ARGS`; upstream installations may use another unit. If a collector directory is already in use, integrate this probe into the intended existing layout rather than silently discarding other collectors.
+
+Restart the exporter through its service manager, then confirm these samples appear in its `/metrics` response and through the existing Prometheus target:
+
+| Metric | Meaning |
+|---|---|
+| `gntech_pbs_inventory_query_success` | 1 only when the inventory command and data validation succeeded |
+| `gntech_pbs_expected_group_present` | Exact expected group has at least one listed snapshot |
+| `gntech_pbs_newest_snapshot_timestamp_seconds` | Newest matching snapshot's UNIX timestamp, 0 when no usable inventory |
+| `gntech_pbs_inventory_collected_timestamp_seconds` | When this collector attempt completed |
+
+The collector exposes one fixed group per instance without putting credentials or arbitrary backup IDs into labels. Use the existing `job`/`instance` scrape labels to identify the probe host. Keep exporter access restricted; port reachability alone is not an authentication policy.
+
+## Load separate failure rules
+
+Save `rules/pbs-recovery.yml`, replacing the example scrape labels with the **actual** target that exports these files. This example assumes one dedicated probe target; for several expected probe hosts create explicit inventory checks for each.
+
+```yaml
+groups:
+  - name: pbs-recovery
+    rules:
+      - alert: PBSInventoryQueryFailed
+        expr: gntech_pbs_inventory_query_success{job="linux",instance="monitor.example.com:9100"} == 0
+        for: 2m
+        labels: {severity: warning, service: backup-recovery}
+        annotations:
+          summary: "Cannot query the off-site PBS inventory"
+      - alert: PBSExpectedGroupMissing
+        expr: |
+          (gntech_pbs_expected_group_present{job="linux",instance="monitor.example.com:9100"} == 0)
+          and on (job,instance)
+          (gntech_pbs_inventory_query_success == 1)
+        for: 2m
+        labels: {severity: warning, service: backup-recovery}
+        annotations:
+          summary: "Expected off-site backup group has no snapshots"
+      - alert: PBSBackupTooOld
+        expr: |
+          (time() - gntech_pbs_newest_snapshot_timestamp_seconds{job="linux",instance="monitor.example.com:9100"} > 93600)
+          and on (job,instance) (gntech_pbs_expected_group_present == 1)
+          and on (job,instance) (gntech_pbs_inventory_query_success == 1)
+        for: 5m
+        labels: {severity: warning, service: backup-recovery}
+        annotations:
+          summary: "Off-site backup is older than the selected 26-hour limit"
+      - alert: PBSInventoryCollectorStale
+        expr: |
+          absent(gntech_pbs_inventory_collected_timestamp_seconds{job="linux",instance="monitor.example.com:9100"})
+          or (time() - gntech_pbs_inventory_collected_timestamp_seconds{job="linux",instance="monitor.example.com:9100"} > 180)
+        for: 2m
+        labels: {severity: warning, service: backup-recovery}
+        annotations:
+          summary: "PBS inventory collector stopped or disappeared"
+```
+
+A twenty-six-hour freshness limit is only a sample for a daily backup/sync. Choose the threshold from your recovery-point objective and observed completion times. Validate rules and the complete Prometheus configuration with matching `promtool`, apply through the existing deployment workflow, and confirm the group appears on the Rules page. Route `service=backup-recovery` to a tested contact point.
+
+## Record an actual verified restore separately
+
+Create a small encrypted canary archive with a trusted marker checksum and retain its exact snapshot/key mapping using the recovery-key procedure. Use a separate restore identity and private encrypted scratch directory. Restore that exact archive from the **destination**, verify the marker with `sha256sum -c`, and record success only after the comparison passes.
+
+The companion `record-restore-success.py` writes `gntech_pbs_last_verified_restore_timestamp_seconds` atomically after you supply the trusted checksum file and restored directory. It runs as the authorized restore operator, not the inventory token. The marker must have been recorded before the restore through an independent trusted path. It does not turn a file restore into evidence of a guest boot or application recovery.
+
+Add a rule for that exact exporter target checking `time() - gntech_pbs_last_verified_restore_timestamp_seconds > 2592000` (thirty days), plus an `absent(...)` check for no recorded evidence. Match the cadence to your restore policy. Keep `node_textfile_scrape_error` and the exporter's own scrape health monitored as well.
+
+## Rehearse the distinctions and recover the probe
+
+On a test namespace, temporarily select a nonexistent group: require a successful query with group-present 0 and its matching alarm. Use an invalid test credential: require query-success 0 and a failed service, not an empty inventory success. Stop the timer: require stale/missing collector detection. Temporarily lower the freshness threshold on the test target instead of deleting backups.
+
+Restore the original config, restart the service/timer, and confirm fresh metrics plus delivered recovery notifications. Run the canary restore and confirm only its verified timestamp advances. Never update restore evidence just because a new snapshot or sync task exists.
+
+Back up the installed collector, non-secret settings, protected token recovery process and rules. If a change fails, restore the known-good script/configuration, rerun the service and inspect both the metric contents and Prometheus. Keep the collector account free of prune permissions; this monitoring installation does not need to delete a backup.
+
+## Official references
+
+- [PBS inventory, authentication and encryption](https://pbs.proxmox.com/docs/backup-client.html)
+- [Client snapshot and restore commands](https://pbs.proxmox.com/docs/proxmox-backup-client/man1.html)
+- [PBS roles and token ACLs](https://pbs.proxmox.com/docs/user-management.html)
 - [Node Exporter textfile collector](https://github.com/prometheus/node_exporter#textfile-collector)
-- [Prometheus alerting rules](https://prometheus.io/docs/prometheus/latest/configuration/alerting_rules/)
+- [Prometheus rules and pending periods](https://prometheus.io/docs/prometheus/latest/configuration/alerting_rules/)
