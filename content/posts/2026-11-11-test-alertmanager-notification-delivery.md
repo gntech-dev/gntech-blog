@@ -1,5 +1,5 @@
 ---
-title: Deploy Prometheus Alerts That Reach Your Inbox
+title: Deploy Reliable Prometheus Alerts with Independent Outage Detection
 description: Configure persistent Prometheus and Alertmanager services, deliver firing and recovery emails, and
   troubleshoot routing and maintenance changes.
 date: 2026-11-11 00:00:00-04:00
@@ -219,7 +219,71 @@ For a routing change, copy the known-good file before editing, validate the cand
 
 Use `docker compose logs --since 10m prometheus alertmanager` and the SMTP provider's delivery records. Redact addresses and credentials before sharing. HTML templates should escape annotation data; a useful basic message is better than an elaborate untested template.
 
-Before relying on the service, test a real target outage and add an independently hosted watchdog. A monitoring host that loses power cannot warn through itself.
+Before relying on the service, test a real target outage. The independent watchdog below checks the monitoring path itself.
+
+## Detect failure of the monitoring system itself
+
+Your normal alerting host cannot reliably report its own power or network failure. Add one outside observer for the complete evaluator → Alertmanager → outbound HTTPS path. Use Healthchecks.io or an independently hosted equivalent outside that failure domain. Keep its notification channel independent of your own monitoring server.
+
+In Healthchecks.io, create one dedicated check per site, choose a Simple one-minute period with a two-minute grace, and assign an external integration you can read. Test that integration first. Keep its UUID-form success URL secret. Two sites sharing a check can mask one another's outages.
+
+In the same private Compose directory, store the URL:
+
+```bash
+read -r -s -p 'Dedicated external check success URL: ' watchdog_url
+printf '\n'
+test -n "$watchdog_url"
+printf '%s' "$watchdog_url" > secrets/watchdog-url
+unset watchdog_url
+chmod 644 secrets/watchdog-url
+```
+
+The project parent remains mode 0700; the mode makes the bind-mounted file readable to the container. Add `./secrets/watchdog-url:/run/secrets/watchdog-url:ro` to the existing Alertmanager service's volumes. Add `rules/watchdog.yml`:
+
+```yaml
+groups:
+  - name: monitoring-watchdog
+    rules:
+      - alert: MonitoringWatchdog
+        expr: vector(1)
+        labels:
+          severity: none
+          service: monitoring-watchdog
+        annotations:
+          summary: "Continuous monitoring-path heartbeat"
+```
+
+Add a `routes` list under the existing Alertmanager root `route` and put this child before any broad matching route. Keep the normal root receiver:
+
+```yaml
+routes:
+  - receiver: external-watchdog
+    matchers:
+      - 'alertname="MonitoringWatchdog"'
+    group_by: [alertname]
+    group_wait: 0s
+    group_interval: 1m
+    repeat_interval: 1m
+```
+
+Add this receiver under the existing `receivers` list:
+
+```yaml
+- name: external-watchdog
+  webhook_configs:
+    - url_file: /run/secrets/watchdog-url
+      send_resolved: false
+```
+
+The dedicated route keeps a deliberately always-firing signal out of ordinary paging. A POST to the success URL counts as a check-in, so resolved notifications are disabled. The outside observer alarms on **absence of check-ins**, not on the JSON alert status. Do not mute this route with a broad maintenance silence unintentionally.
+
+Make the rule mode 0644, run the same complete Prometheus/amtool validations, then recreate Alertmanager to apply the new mount and restart Prometheus. A restart alone does not add a new mount. Require two distinct accepted check-ins on the observer's Events page, not merely a firing alert or HTTP success code.
+
+During a planned staging drill, stop only Alertmanager with `docker compose stop alertmanager`. Leave the outside check enabled. Record the last accepted ping, the Down transition and the warning actually received through the independent channel. Restart with `docker compose up -d alertmanager`; require a new accepted ping and recovery. The sample period plus grace implies roughly three minutes before Down, followed by notification transport time. Record actual timing rather than treating that estimate as a delivery guarantee.
+
+Test evaluator loss separately. An alert already sent to Alertmanager can remain alive until its supplied end time, so stopping Prometheus need not stop all check-ins instantly. That expiry and notification processing belong in the observed detection window. A failed outside check cannot by itself distinguish evaluator failure, routing mistakes, lost DNS/TLS or a dead host.
+
+Keep the observer account and its recovery access independent of your primary SSO. If retiring the sender, pause the outside check first. Complete both ordinary firing/recovery email and outside-loss testing before relying on this monitoring path.
 
 ## Official references
 
@@ -229,3 +293,6 @@ Before relying on the service, test a real target outage and add an independentl
 - [Alertmanager management interfaces](https://prometheus.io/docs/alerting/latest/management_api/)
 - [Compose service and volume configuration](https://docs.docker.com/reference/compose-file/services/)
 - [Prometheus releases](https://github.com/prometheus/prometheus/releases) and [Alertmanager releases](https://github.com/prometheus/alertmanager/releases)
+
+- [Independent observer integration](https://healthchecks.io/docs/configuring_prometheus/)
+- [Observer period and grace](https://healthchecks.io/docs/configuring_checks/)
