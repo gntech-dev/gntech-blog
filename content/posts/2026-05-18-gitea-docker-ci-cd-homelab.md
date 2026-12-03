@@ -1,508 +1,213 @@
 ---
-title: "Gitea Docker Deployment — Self-Hosted Git and CI/CD for Homelab"
-description: "Deploy Gitea with Docker Compose, PostgreSQL, and SSH in your homelab. Set up Gitea Actions for CI/CD, automate Docker builds, and back up your repositories."
-date: 2026-05-18T17:00:00-04:00
+title: Deploy Gitea with Docker Compose and Recover from PostgreSQL Outages
+description: Use Docker Compose health checks, a scoped database login and persistent volumes, then verify Git data
+  after a database outage and container replacement.
+date: '2026-05-18T17:00:00-04:00'
+draft: false
+ShowToc: true
 tags:
-  - docker
-  - docker-compose
-  - devops
-  - homelab
-  - security
+- docker
+- postgresql
+- disaster-recovery
+- homelab
 keywords:
-  - Gitea Docker deployment homelab
-  - self-hosted Git server Docker compose
-  - Gitea Actions CI/CD setup
-  - Gitea PostgreSQL Docker deployment
-  - Gitea Docker backup strategy
-  - Gitea Actions runner Docker
-  - self-hosted Git CI CD pipeline
-summary: "Complete guide to deploying Gitea with Docker Compose in your homelab — PostgreSQL backend, SSH passthrough, daily backups, and Gitea Actions CI/CD for automated Docker builds and deployments."
+- Gitea Docker Compose
+- Gitea PostgreSQL deployment
+- PostgreSQL outage recovery
+- self-hosted Git backup
+summary: Use Docker Compose health checks, a scoped database login and persistent volumes, then verify Git data
+  after a database outage and container replacement.
+cover:
+  image: /images/posts/late-database-recovery/featured.webp
+  alt: An operator reaches toward a standby computer beside another computer on a lit workbench.
+  caption: AI-generated editorial artwork.
+  relative: false
+lastmod: '2026-12-03T10:00:00-04:00'
 ---
 
-Relying on GitHub, GitLab, or Bitbucket for every project puts your
-infrastructure code, Docker Compose files, and Ansible playbooks on
-someone else's servers. For a homelab where you control every packet,
-your source code should live in your own VLAN.
+Compose can wait for PostgreSQL before starting an application, but that does not answer what happens when the database disappears later. This tutorial deploys a real private Gitea instance and tests both startup ordering and recovery after a PostgreSQL interruption. The final check reads a real repository, not a custom readiness app.
 
-**Gitea** is a self-hosted Git server written in Go. The binary is
-~100 MB with zero dependencies, and the Docker image with PostgreSQL
-runs comfortably on a 1 GB RAM LXC container. It supports SSH and
-HTTP(S) access, pull requests, issue tracking, a built-in registry,
-and — most importantly for this guide — **Gitea Actions**, a
-GitHub-Actions-compatible CI/CD system that runs on your own
-hardware.
+Use a fresh Linux VM with Docker Engine, Compose v2, Bash, OpenSSL, Git and SSH. Allow space for repositories and database backups. This is a private single-host installation: HTTP binds to loopback and Git access uses an SSH-forwarded HTTP connection. It does not publish an internet-facing service or enable Gitea's SSH server.
 
-This guide covers the full stack: Docker Compose deployment with
-PostgreSQL, SSH configuration for git operations, Traefik reverse
-proxy integration, backup automation, and a working CI/CD pipeline
-that builds and deploys Docker images inside your homelab.
+Choose a reviewed maintained **rootful Gitea image** from the official registry. This example deliberately uses the PostgreSQL 17 data-directory layout; use the supported `postgres:17` branch and record the exact digest. A major-version change needs a database upgrade plan, not simply another image tag. Gitea's rootful and rootless images have different layouts; do not swap them into the same mounts.
 
----
+**Preparation:** Compose and upstream Gitea/PostgreSQL documentation were reviewed. This deployment and database-recovery drill have not been run here; keep the PR in draft until the selected images pass the acceptance steps.
 
-## Gitea Docker Compose Deployment
+This revision replaces the existing Gitea guide at its established URL. It concentrates on a complete private deployment and recovery boundary. Public proxying and CI runners should be separate, deliberately scoped changes rather than unverified extras in the same recipe.
 
-The standard Gitea deployment uses two containers: Gitea itself and a
-PostgreSQL database. A third service for Redis is optional — Gitea
-can use file-based sessions for small deployments.
+## Keep application identity separate from database administration
 
-### Complete Docker Compose Configuration
+The database initializes with an administrator password, then creates a separate `gitea` role that owns only the application's database. Gitea receives the application password, not the database administrator password. No PostgreSQL port is published on the host.
+
+Create a new directory:
+
+```bash
+umask 077
+mkdir -m 0700 gitea-private
+cd gitea-private
+read -r -p 'Reviewed rootful Gitea image, with tag or digest: ' gitea_image
+test -n "$gitea_image"
+printf 'GITEA_IMAGE=%s\nPOSTGRES_IMAGE=postgres:17\n' "$gitea_image" > .env
+printf 'DB_ADMIN_PASSWORD=%s\n' "$(openssl rand -hex 32)" >> .env
+printf 'GITEA_DB_PASSWORD=%s\n' "$(openssl rand -hex 32)" >> .env
+chmod 600 .env
+```
+
+Treat `.env` as a secret and keep it out of Git. Environment credentials remain visible to Docker administrators; they are not isolated from control of the daemon.
+
+Save as `db-init.sh`:
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+psql --username "$POSTGRES_USER" --dbname postgres \
+  --set=ON_ERROR_STOP=1 --set=app_password="$GITEA_DB_PASSWORD" <<'SQL'
+CREATE ROLE gitea LOGIN PASSWORD :'app_password';
+CREATE DATABASE gitea OWNER gitea;
+SQL
+```
+
+The official PostgreSQL entrypoint runs this only for an **empty** database volume. Changing `.env` later does not rotate an already-created database role password. Rotate through SQL and update the application together.
+
+## Define the Compose service
+
+Save as `compose.yaml`:
 
 ```yaml
-# /opt/gitea/docker-compose.yml
+name: gitea-private
 services:
-  server:
-    image: gitea/gitea:1.23
-    container_name: gitea
+  db:
+    image: ${POSTGRES_IMAGE:?Select PostgreSQL 17}
+    restart: unless-stopped
     environment:
-      - USER_UID=1000
-      - USER_GID=1000
-      - GITEA__database__DB_TYPE=postgres
-      - GITEA__database__HOST=db:5432
-      - GITEA__database__NAME=gitea
-      - GITEA__database__USER=gitea
-      - GITEA__database__PASSWD=${DB_PASSWORD}
-      - GITEA__server__DOMAIN=git.gntech.dev
-      - GITEA__server__HTTP_PORT=3000
-      - GITEA__server__ROOT_URL=https://git.gntech.dev
-      - GITEA__server__SSH_DOMAIN=git.gntech.dev
-      - GITEA__server__SSH_PORT=2222
-      - GITEA__server__SSH_LISTEN_PORT=22
-      - GITEA__server__DISABLE_SSH=false
-      - GITEA__server__START_SSH_SERVER=true
-      - GITEA__metrics__ENABLED=true
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${DB_ADMIN_PASSWORD:?Set admin password}
+      GITEA_DB_PASSWORD: ${GITEA_DB_PASSWORD:?Set application password}
     volumes:
-      - ./data:/data
-      - /etc/timezone:/etc/timezone:ro
-      - /etc/localtime:/etc/localtime:ro
-    ports:
-      - "2222:22"
-    networks:
-      - proxy
-      - internal
+      - database:/var/lib/postgresql/data
+      - ./db-init.sh:/docker-entrypoint-initdb.d/10-gitea.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+  gitea:
+    image: ${GITEA_IMAGE:?Select rootful Gitea}
     restart: unless-stopped
     depends_on:
       db:
         condition: service_healthy
-    labels:
-      - "traefik.enable=true"
-      - "traefik.http.routers.gitea.rule=Host(`git.gntech.dev`)"
-      - "traefik.http.routers.gitea.entrypoints=websecure"
-      - "traefik.http.services.gitea.loadbalancer.server.port=3000"
-
-  db:
-    image: postgres:16-alpine
-    container_name: gitea-db
     environment:
-      - POSTGRES_USER=gitea
-      - POSTGRES_PASSWORD=${DB_PASSWORD}
-      - POSTGRES_DB=gitea
+      USER_UID: "1000"
+      USER_GID: "1000"
+      GITEA__database__DB_TYPE: postgres
+      GITEA__database__HOST: db:5432
+      GITEA__database__NAME: gitea
+      GITEA__database__USER: gitea
+      GITEA__database__PASSWD: ${GITEA_DB_PASSWORD:?Set application password}
+      GITEA__server__ROOT_URL: http://localhost:3000/
+      GITEA__server__DISABLE_SSH: "true"
+      GITEA__service__DISABLE_REGISTRATION: "true"
+    ports:
+      - "127.0.0.1:3000:3000"
     volumes:
-      - ./postgres:/var/lib/postgresql/data
-    networks:
-      - internal
-    restart: unless-stopped
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U gitea"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-
-networks:
-  proxy:
-    external: true
-  internal:
-    internal: true
+      - gitea-data:/data
+volumes:
+  database:
+  gitea-data:
 ```
 
-### Environment File
-
-Create `.env` alongside the Compose file:
+`db:5432` is a Compose DNS name inside the project, not the host's loopback. Health checking gates initial startup; it does not recreate schema, validate every query, or restart Gitea whenever PostgreSQL becomes unhealthy. The two named volumes persist across ordinary container replacement.
 
 ```bash
-# /opt/gitea/.env
-DB_PASSWORD=$(openssl rand -base64 32)
-```
-
-Generate it once and keep it in the `.env` file. Never commit this to
-version control — yes, the irony of keeping a Git password outside
-Git is intentional.
-
-### First Run
-
-```bash
-mkdir -p /opt/gitea/{data,postgres}
-cd /opt/gitea
-echo 'DB_PASSWORD=your-secure-password-here' > .env
+chmod 755 db-init.sh
+docker compose config --quiet
+docker compose pull
 docker compose up -d
+docker compose ps
+docker compose logs --since 5m db gitea
 ```
 
-On first start, Gitea runs the installer at
-`https://git.gntech.dev/install`. Pre-fill the database settings from
-the environment variables above. Set the **Server Domain** and **Gitea
-Base URL** to your domain. SSH port should match the mapped port
-(2222 in this setup).
+Do not print full expanded Compose configuration into shared logs because it includes passwords. Inspect the pulled image references/digests with `docker compose images` and `docker image inspect` and record them privately with the deployment configuration.
 
-After installation, Gitea auto-configures itself from the database
-settings and the admin account you create during setup.
+## Complete private setup and create real test data
 
----
-
-## SSH Configuration for Git Operations
-
-Gitea runs its own SSH server inside the container on port 22. The
-Compose file maps host port 2222 to container port 22. Users configure
-their local Git client to use this port:
+From your laptop:
 
 ```bash
-# On your workstation or management machine
-git clone ssh://git@git.gntech.dev:2222/username/repo.git
+ssh -N -L 3000:127.0.0.1:3000 ops@gitea-host.example.com
 ```
 
-For SSH key authentication, add your public key in Gitea's web UI
-under **Settings → SSH/GPG Keys**.
+Open `http://localhost:3000`. Confirm the installation page's database fields point to `db:5432`, database `gitea`, and the dedicated `gitea` role. Complete setup and create the initial administrator through the private browser connection. Keep registration disabled, configure MFA and save independent recovery access. Verify the installer cannot be reused after setup.
 
-### Alternative: Host SSH Passthrough
+Create a private `recovery-check` repository with a README and a known test file. Clone it using the exact HTTP URL shown by Gitea, add a harmless commit, and record its ID with `git rev-parse HEAD`. Use a scoped application token or an approved credential helper when required; do not include passwords in clone URLs or shell history.
 
-If you already run an SSH server on the Docker host and prefer not
-to expose another port, use SSH port forwarding instead. Add this to
-your `~/.ssh/config`:
-
-```
-Host git.gntech.dev
-  HostName git.gntech.dev
-  Port 2222
-  User git
-  IdentityFile ~/.ssh/id_ed25519
-```
-
-Then clone normally:
+On the host, verify the application role is not a database superuser:
 
 ```bash
-git clone git@git.gntech.dev:username/repo.git
-# Port 2222 is used automatically from ~/.ssh/config
+docker compose exec -T db psql -U postgres -d postgres \
+  -c "SELECT rolname, rolsuper, rolcreatedb, rolcreaterole FROM pg_roles WHERE rolname='gitea';"
 ```
 
----
+All three privilege flags should be false. The database owner can still manage its own schema, which Gitea needs for migrations. Keep other applications in separate databases and roles.
 
-## Traefik Reverse Proxy Integration
+## Test the initial database gate
 
-The Docker labels on the Gitea service register it with Traefik
-automatically. Add the `proxy` network and the `websecure` entrypoint
-to your Traefik configuration:
-
-```yaml
-# traefik.yml — dynamic config or labels
-labels:
-  - "traefik.http.routers.gitea.rule=Host(`git.gntech.dev`)"
-  - "traefik.http.routers.gitea.entrypoints=websecure"
-  - "traefik.http.routers.gitea.tls.certresolver=letsencrypt"
-  - "traefik.http.services.gitea.loadbalancer.server.port=3000"
-```
-
-Traefik terminates TLS, passes plain HTTP/1.1 to the Gitea container
-on port 3000, and Gitea does not need to know about certificates at
-all. This is the cleanest setup — Gitea's built-in HTTPS is disabled
-because Traefik handles it upstream.
-
----
-
-## Backup Strategy
-
-Your Git repositories are Gitea's most valuable asset. Back them up
-daily with a script that runs inside the container:
+Perform this only on the new disposable instance after saving the test data. Stop both services without deleting volumes:
 
 ```bash
-#!/bin/bash
-# /opt/gitea/backup.sh — run via cron
-
-BACKUP_DIR="/opt/gitea/backups"
-RETENTION_DAYS=30
-TIMESTAMP=$(date +%Y%m%d-%H%M%S)
-
-mkdir -p "$BACKUP_DIR"
-
-# Run Gitea's built-in dump command
-docker exec gitea bash -c "
-  /usr/local/bin/gitea dump \
-    -c /data/gitea/conf/app.ini \
-    -f /tmp/gitea-dump.zip \
-    --skip-repository-archive \
-    --skip-log \
-    --skip-custom-dir
-"
-
-# Copy dump and database
-docker cp gitea:/tmp/gitea-dump.zip "$BACKUP_DIR/gitea-dump-$TIMESTAMP.zip"
-docker exec gitea rm /tmp/gitea-dump.zip
-
-# Rotate old backups
-find "$BACKUP_DIR" -name "gitea-dump-*.zip" -mtime +$RETENTION_DAYS -delete
-
-echo "Backup complete: gitea-dump-$TIMESTAMP.zip"
+docker compose stop gitea db
+docker compose up -d gitea
+docker compose ps
 ```
 
-Add it to the host's cron:
+Compose should start the dependency, wait for its health condition, then start Gitea. Verify the repository and recorded commit through the browser or a fresh clone. If PostgreSQL never becomes healthy, inspect its logs and storage; do not bypass the condition and call the deployment healthy.
+
+## Test an outage after the application is running
+
+Record the running application container before the interruption:
 
 ```bash
-# /etc/cron.d/gitea-backup
-0 3 * * * root /opt/gitea/backup.sh
+gitea_id="$(docker compose ps -q gitea)"
+docker inspect --format '{{.Id}} {{.State.StartedAt}} {{.RestartCount}}' "$gitea_id"
+docker compose stop db
 ```
 
-This produces a complete dump including repositories, database, and
-configuration — everything needed to restore Gitea on a fresh install.
+Use a new browser request that needs the database, such as opening the private repository while authenticated. Record the error and Gitea logs. Static pages or cached assets are not a valid outage probe. Restore PostgreSQL with `docker compose up -d db`, wait for its healthy state, then retry the real repository operation.
 
----
+Compare the Gitea container ID, start time and restart count afterward. If the operation succeeds without an application restart, that establishes runtime recovery for these selected versions and this case. If it does not, preserve the error, check connection/authentication state and use `docker compose restart gitea` as an explicit recovery action. Do not describe an operator restart as automatic reconnection.
 
-## Gitea Actions — Self-Hosted CI/CD
-
-Gitea Actions is the killer feature. It is compatible with GitHub
-Actions syntax, which means existing workflows from GitHub projects
-port over with minimal changes. Runners execute jobs on your
-infrastructure, not on a cloud provider's bill.
-
-### Enabling Actions
-
-In the Gitea web UI, go to **Site Administration → Actions** and
-ensure **Enable Actions** is checked. Then deploy a runner:
-
-### Deploy a Docker-Based Runner
-
-```yaml
-# /opt/gitea-runner/docker-compose.yml
-services:
-  runner:
-    image: gitea/act_runner:latest
-    container_name: gitea-runner
-    environment:
-      - CONFIG_FILE=/config.yaml
-      - GITEA_INSTANCE_URL=https://git.gntech.dev
-      - GITEA_RUNNER_REGISTRATION_TOKEN=${RUNNER_TOKEN}
-      - GITEA_RUNNER_NAME=homelab-runner
-      - DOCKER_HOST=tcp://docker-socket-proxy:2375
-    volumes:
-      - ./data:/data
-      - ./config.yaml:/config.yaml:ro
-    networks:
-      - proxy
-    restart: unless-stopped
-    depends_on:
-      - docker-socket-proxy
-
-  docker-socket-proxy:
-    image: tecnativa/docker-socket-proxy
-    container_name: docker-socket-proxy
-    environment:
-      - CONTAINERS=1
-      - POST=1
-      - BUILD=1
-      - IMAGES=1
-      - INFO=1
-      - AUTH=1
-      - EXEC=1
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-    networks:
-      - proxy
-    restart: unless-stopped
-
-networks:
-  proxy:
-    external: true
-```
-
-The `docker-socket-proxy` sidecar provides the runner with Docker
-access without exposing the socket directly. The runner builds images,
-runs containers, and executes commands — all through a restricted API
-proxy.
-
-### Registering the Runner
+Next, in the same disposable project, replace only the database container while retaining its named volume:
 
 ```bash
-# Get the registration token from Gitea Admin → Actions → Create Runner
-# Then:
-cd /opt/gitea-runner
-echo 'RUNNER_TOKEN=your-token-here' > .env
-docker compose up -d
+docker compose up -d --no-deps --force-recreate db
+docker compose ps
 ```
 
-The runner registers itself with Gitea on startup. Check the runner
-status in **Site Administration → Actions → Runners**.
+Repeat the authenticated repository check and fresh clone. This tests container replacement using the same PostgreSQL major and existing data, not disaster recovery or a major database upgrade. An existing TCP connection cannot move to another container; the application must establish a new one after it fails.
 
-### Example Workflow — Build and Deploy a Docker Image
+## Back up both parts before upgrades
 
-Place this `.gitea/workflows/build.yml` in your repository:
+The service consists of repositories/files in `gitea-data`, the PostgreSQL database, and configuration/secrets. A database dump alone is incomplete. To create a consistent maintenance-window backup, stop Gitea writes, use the database's native dump tooling, and preserve the matching Gitea data/configuration through your backup system. Follow the official restore procedure on a separate host and verify the recorded repository, not just an archive listing.
 
-```yaml
-# .gitea/workflows/build.yml
-name: Build and Deploy
-on:
-  push:
-    branches: [main]
+Keep the previous images and a compatible backup before upgrading. A schema migration can make image-only rollback unsafe. Do not use `docker compose down --volumes` as routine troubleshooting; that removes the data this deployment is intended to preserve.
 
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+| Symptom | Investigate |
+|---|---|
+| Database health never passes | DB logs, disk space, volume permissions and initialization failure |
+| Gitea cannot authenticate | Application role, actual stored password and configuration; `.env` edits do not rewrite old DB credentials |
+| Setup wizard reappears | Gitea data/config volume attachment and intended project identity |
+| Repository missing after replacement | Same named volumes, correct project name, correct database and repository path |
+| App stays broken after database returns | Application logs and observed reconnection behavior; record any required restart |
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+Before public use, add a deliberately configured HTTPS proxy, correct external ROOT_URL, access controls, notifications, monitoring and tested backups. This private deployment is a complete starting point for the database workflow; internet exposure is a separate change.
 
-      - name: Log in to Gitea Container Registry
-        uses: docker/login-action@v3
-        with:
-          registry: git.gntech.dev
-          username: ${{ secrets.GITEA_USER }}
-          password: ${{ secrets.GITEA_TOKEN }}
+## Official references
 
-      - name: Build and push
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          push: true
-          tags: git.gntech.dev/${{ github.repository }}:${{ github.sha }}
-
-      - name: Deploy to homelab
-        uses: appleboy/ssh-action@v1.0.3
-        with:
-          host: ${{ secrets.DEPLOY_HOST }}
-          username: ${{ secrets.DEPLOY_USER }}
-          key: ${{ secrets.DEPLOY_KEY }}
-          script: |
-            cd /opt/apps/myapp
-            docker compose pull
-            docker compose up -d --force-recreate
-```
-
-### Secrets Configuration
-
-Add secrets in the Gitea repository at **Settings → Actions → Secrets**:
-
-- `GITEA_USER` — your Gitea username
-- `GITEA_TOKEN` — a personal access token from **Settings → Applications**
-- `DEPLOY_HOST`, `DEPLOY_USER`, `DEPLOY_KEY` — SSH credentials for
-  the target Docker host
-
-### Runner Labels
-
-Gitea Actions runners use labels instead of GitHub's
-`runs-on: ubuntu-latest`. The default runner image ships with labels
-like `ubuntu-latest:docker://node:20-bullseye`. If your workflow
-uses `runs-on: ubuntu-latest` and the runner has that label, it
-matches automatically.
-
-You can define custom labels in the runner's `config.yaml`:
-
-```yaml
-# /opt/gitea-runner/config.yaml
-runner:
-  labels:
-    - "ubuntu-latest:docker://node:20-bullseye"
-    - "docker-builder:docker://docker:27-cli"
-```
-
----
-
-## Performance Tuning for Low-Spec Hosts
-
-Gitea is lightweight by design, but a few optimizations help it run
-on constrained hardware:
-
-```bash
-# Limit Gitea container to 512 MB RAM
-# Add to the Compose file under gitea service:
-deploy:
-  resources:
-    limits:
-      memory: 512M
-```
-
-```ini
-# Gitea config (/data/gitea/conf/app.ini) — disable unused features
-[repository]
-DISABLE_STARS = true
-DISABLE_WATCHERS = true
-DEFAULT_BRANCH = main
-
-[other]
-SHOW_FOOTER_VERSION = false
-SHOW_FOOTER_TEMPLATE_LOAD_TIME = false
-```
-
-```bash
-# Postgres: limit shared buffers (add to db service)
-deploy:
-  resources:
-    limits:
-      memory: 256M
-```
-
-With these limits, Gitea + Postgres stay under 700 MB RAM total,
-leaving headroom for the runner.
-
----
-
-## Security Considerations
-
-Running a Git server on your homelab exposes an attack surface beyond
-the usual web services:
-
-**SSH hardening.** Gitea's built-in SSH server uses its own
-implementation. Keep it behind a non-standard port (2222) or disable
-it entirely and use HTTP(S) cloning only. If you need SSH, restrict
-it with `AllowUsers git` in the Docker host's SSH config.
-
-**Rate limiting.** Traefik middleware protects the HTTP endpoint:
-
-```yaml
-labels:
-  - "traefik.http.middlewares.gitea-ratelimit.ratelimit.average=30"
-  - "traefik.http.middlewares.gitea-ratelimit.ratelimit.burst=60"
-  - "traefik.http.routers.gitea.middlewares=gitea-ratelimit"
-```
-
-**Container registry authentication.** Gitea's built-in container
-registry uses JWT tokens. Generate scoped tokens in
-**Settings → Applications** for CI/CD use. Never use your admin
-password in workflow files.
-
-**Database isolation.** The PostgreSQL service uses an internal Docker
-network (`internal: true`). No other container on the Docker host can
-reach it unless explicitly connected to the `internal` network.
-
----
-
-## Restoring from Backup
-
-If your Gitea instance dies, recovery is a two-step process:
-
-```bash
-# 1. Start fresh Gitea + Postgres with the same docker-compose.yml
-cd /opt/gitea && docker compose up -d
-
-# 2. Copy the latest backup into the container
-docker cp backups/gitea-dump-20260518-030000.zip gitea:/tmp/
-
-# 3. Run restore inside the container
-docker exec -it gitea bash -c "
-  unzip /tmp/gitea-dump-20260518-030000.zip -d /tmp/restore
-  /usr/local/bin/gitea restore \
-    -c /data/gitea/conf/app.ini \
-    -f /tmp/gitea-dump-20260518-030000.zip
-"
-```
-
-After restore, restart the container and verify your repositories are
-back. The dump includes all repos, issues, pull requests, and user
-accounts.
-
----
-
-Gitea replaces GitHub's proprietary offering with a fully self-hosted
-Git stack that runs on the same hardware you already manage. Your
-repositories stay inside your network, CI/CD pipelines run on your
-CPU cycles, and the container registry stores images without egress
-charges. It is one of the highest-impact services you can add to a
-homelab — a single LXC container replaces three external
-dependencies.
+- [Gitea rootful Docker installation](https://docs.gitea.com/installation/install-with-docker/)
+- [Gitea database compatibility and preparation](https://docs.gitea.com/installation/database-prep/)
+- [Gitea environment configuration](https://docs.gitea.com/administration/config-cheat-sheet/)
+- [Gitea backup consistency](https://docs.gitea.com/administration/backup-and-restore/)
+- [Compose health-based dependency ordering](https://docs.docker.com/compose/how-tos/startup-order/)
+- [Official PostgreSQL image initialization](https://hub.docker.com/_/postgres/)
