@@ -1,110 +1,133 @@
 ---
-title: "Test Proxmox Backup Key Recovery Without Primary SSO"
-description: "Use a clean recovery host, a scoped local PBS login, and an offline key kit to restore and verify an encrypted test file."
-date: 2026-11-12T00:00:00-04:00
+title: Recover Encrypted Proxmox Backups Without Your Primary SSO
+description: Prepare independent PBS access and an offline key kit, restore an encrypted archive on a clean host,
+  and preserve old snapshots through key rotation.
+date: 2026-11-12 00:00:00-04:00
 draft: false
 ShowToc: true
-tags: [proxmox, backup, disaster-recovery, homelab]
-keywords: [Proxmox Backup Server encryption key recovery, PBS restore drill, offline recovery kit]
-summary: "Prove that a recovery operator can reach an encrypted snapshot and decrypt it when the primary identity service is unavailable."
+tags:
+- proxmox
+- backup
+- disaster-recovery
+- homelab
+keywords:
+- Proxmox Backup Server encryption key recovery
+- PBS restore drill
+- offline recovery kit
+summary: Prepare independent PBS access and an offline key kit, restore an encrypted archive on a clean host, and
+  preserve old snapshots through key rotation.
 cover:
-  image: "/images/posts/pbs-offline-key-recovery/featured.webp"
-  alt: "An operator reaches for a USB drive in an open lockbox beside a backup appliance."
-  caption: "AI-generated editorial artwork."
+  image: /images/posts/pbs-offline-key-recovery/featured.webp
+  alt: An operator reaches for a USB drive in an open lockbox beside a backup appliance.
+  caption: AI-generated editorial artwork.
   relative: false
+lastmod: '2026-12-03T10:00:00-04:00'
 ---
 
-You can have a healthy off-site backup and still be unable to restore it. The operator might need a directory login to reach the server, or the password manager holding the encryption passphrase might require the same unavailable SSO. This drill tests those dependencies with a one-file archive and a fresh recovery host.
+A backup can survive while its recovery path does not. If the only datastore login uses the directory you are restoring, or its encryption passphrase lives behind the same SSO, the off-site copy may be inaccessible when you need it. This guide prepares independent access, tests an encrypted archive restore, and includes key rotation in the same recovery workflow.
 
-[Part 10 of the GNTECH Infrastructure Series](/posts/2026-11-04-gntech-infrastructure-part-10-backup-disaster-recovery/) covers restoring and booting a VM from an off-site copy. Here the finish line is narrower: an operator retrieves the original encryption key through an independent path and restores bytes that match a known checksum. The procedure targets the PBS 4.2 client and a disposable namespace. Results below are expected observations for the reader to verify.
+Use a surviving PBS 4.2 server and two disposable Linux clients with the matching supported `proxmox-backup-client`: a writer and a clean recovery host. Install the client through Proxmox's official repository instructions for your distribution. You need administration of a **test namespace**, a local console on the recovery host and approved custody for encryption materials. The server itself is already installed; no production identity service is stopped in this walkthrough.
 
-![The recovery host reads an encrypted snapshot from off-site PBS using a local credential and decrypts it using the matching key and passphrase from an offline kit.](/images/posts/pbs-offline-key-recovery/recovery-paths.svg)
+**Preparation:** the procedure is documentation-based and has not been executed against your PBS. The listed outputs are acceptance criteria. This file-archive test establishes key access and decryption; a full VM boot and application recovery remains a separate drill.
 
-## 1. Prepare the two paths
+## Prepare access that survives the incident
 
-Use two disposable Linux VMs with `proxmox-backup-client` installed, one for backup and one for recovery. On the PBS instance that represents your surviving off-site server, create a lab datastore or namespace. This lab writes its test snapshot directly to that server. If your recovery plan uses PBS sync, repeat the recovery half against the actual synced copy once it arrives.
+On the surviving PBS, create a namespace such as `recovery-test` on a datastore with room for a small archive. In Access Control, create two local `pbs`-realm identities, not AD or OpenID logins:
 
-| Dependency | Prepare for the drill |
-| --- | --- |
-| Snapshot access | Grant the backup account `DatastoreBackup` and a separate local PBS realm account `DatastoreReader`, scoped to the lab namespace. Check that the reader can read a snapshot owned by the writer. |
-| Server identity | Have the trusted CA or independently recorded PBS TLS fingerprint available on the recovery host. Record the host, port, datastore and namespace in the recovery notes. |
-| Key custody | Assign someone to retrieve the encrypted key file and its passphrase through the approved recovery process. Check that access to the kit, including any second custodian, works without primary SSO. |
-| Network and console | Use a fresh recovery VM with local console access and a path to PBS. Keep the primary identity provider and ordinary SSO-dependent vault unavailable from this VM. Include DNS, VPN and certificate trust in that dependency check. |
+| Identity | Scoped role | Purpose |
+|---|---|---|
+| `recovery-writer@pbs` | `DatastoreBackup` on the test namespace | Create only the test snapshots |
+| `recovery-reader@pbs` | `DatastoreReader` on the same namespace | Read snapshots regardless of writer ownership |
 
-Leave production identity services running. Apply the isolation only to the recovery VM. Use a fresh local user on it with no default PBS encryption key, no prior PBS session and no mounted source disk.
+If you use API tokens, both the parent user's ACL and the privilege-separated token's ACL must permit the operation. Keep the recovery reader separate from automated monitoring and routine backup writers. Test reading a snapshot owned by the writer before relying on the ACL.
 
-## 2. Create a disposable encrypted snapshot
+Record the repository hostname/port, datastore, namespace, CA trust or independently verified TLS fingerprint, and an emergency network path. Obtain a self-signed certificate fingerprint through an already trusted console, not by approving an unknown fingerprint at the moment of recovery. Include DNS, VPN, password-vault and device-login dependencies in the access review.
 
-On the backup VM, use the account with write permission. The hostname, datastore and namespace below are placeholders. Use normal CA validation or set `PBS_FINGERPRINT` in the shell to the independently verified value for a self-signed server before connecting.
+Use `proxmox-backup-client version` to record the client baseline. On the recovery VM use a fresh local account with no default encryption key, cached PBS session or mounted source disk. Make only its dependency on primary SSO unavailable; keep live production identity services running.
+
+## Create and identify an encrypted recovery point
+
+On the writer, run in one Bash shell. Replace repository/datastore names and namespace; the client prompts for the writer password. For a self-signed server, export the independently recorded `PBS_FINGERPRINT` first.
 
 ```bash
 set -e
 umask 077
 work="$(mktemp -d)"
-repo='lab-writer@pbs@pbs-recovery.example:lab-store'
-namespace='key-drill'
-backup_id="key-drill-$(date -u +%Y%m%dT%H%M%SZ)"
-
+repo='recovery-writer@pbs@pbs-recovery.example:offsite'
+namespace='recovery-test'
+backup_id="key-recovery-$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir "$work/input"
-printf '%s\n' "PBS recovery fixture for $backup_id" > "$work/input/fixture.txt"
-(cd "$work/input" && sha256sum fixture.txt) > "$work/fixture.sha256"
-
-proxmox-backup-client key create "$work/original.json"
-proxmox-backup-client backup "drill.pxar:$work/input" \
+printf 'Recovery marker for %s\n' "$backup_id" > "$work/input/marker.txt"
+(cd "$work/input" && sha256sum marker.txt) > "$work/marker.sha256"
+proxmox-backup-client key create "$work/key-A.json"
+proxmox-backup-client backup "recovery.pxar:$work/input" \
   --backup-type host --backup-id "$backup_id" \
   --repository "$repo" --ns "$namespace" \
-  --keyfile "$work/original.json" --crypt-mode encrypt
-
+  --keyfile "$work/key-A.json" --crypt-mode encrypt
 proxmox-backup-client snapshot list "host/$backup_id" \
   --repository "$repo" --ns "$namespace"
 ```
 
-Choose a lab passphrase at the key creation prompt. Record the exact `host/<id>/<timestamp>` snapshot path from the listing and copy `fixture.sha256` to the drill notes. Put a copy of `original.json` in the offline kit. Store the passphrase according to your recovery policy and exercise the actual retrieval process. The snapshot path and fixture checksum can be passed separately from the secrets. For this drill, leave the original VM and its copy of the key inaccessible to the recovery operator.
+Choose a strong key passphrase through the prompt. Copy the exact `host/id/timestamp` path from the snapshot listing into the recovery record. Do not select a snapshot later by assuming “the newest” is the intended recovery point.
 
-## 3. Prove that the correct key matters
+## Build and retrieve the recovery kit
 
-On the clean recovery VM, start the clock before retrieving anything. Enter the local reader's password at the client prompt. Enter your real lab repository and snapshot values when prompted below, and use the same CA or verified fingerprint procedure as on the writer.
+Put an encrypted copy of `key-A.json` into the approved offline kit; retrieve its passphrase through a separate controlled process. Also retain the snapshot identifier, trusted checksum, server trust information and reader-access instructions. The key filename alone is not a reliable generation identifier: record its fingerprint/identity using the supported key tools and your custody record.
+
+Test the actual retrieval process, including a second custodian if required. A file that exists on the writer's disk is not an independent recovery kit. Keep source credentials, encryption materials and client workspaces out of public Git and ordinary support logs. If creating a paper recovery copy, use the official paper-key workflow and test its reconstruction before relying on it.
+
+On the clean recovery host, start the clock before retrieving secrets. Place the recovered key and checksum on private encrypted scratch storage. The following assumes they are available as `key-A.json` and `marker.sha256` in a private directory whose absolute path you enter:
 
 ```bash
 set -e
 umask 077
-recovery="$(mktemp -d)"
-read -r -p 'PBS repository (lab reader): ' repo
-read -r -p 'PBS namespace: ' namespace
-read -r -p 'Snapshot path (host/id/timestamp): ' snapshot
-
+read -r -p 'Private recovery directory: ' recovery
+test -d "$recovery"
+read -r -p 'Reader repository: ' repo
+read -r -p 'Namespace: ' namespace
+read -r -p 'Exact snapshot path: ' snapshot
+chmod 600 "$recovery/key-A.json"
 proxmox-backup-client snapshot files "$snapshot" \
   --repository "$repo" --ns "$namespace"
-
-proxmox-backup-client key create "$recovery/wrong.json"
-if proxmox-backup-client restore "$snapshot" drill.pxar "$recovery/wrong" \
-  --repository "$repo" --ns "$namespace" --keyfile "$recovery/wrong.json"; then
-  printf '%s\n' 'Unexpected success with the wrong key. Stop and inspect the archive.' >&2
-  exit 1
-fi
+proxmox-backup-client restore "$snapshot" recovery.pxar "$recovery/restored-A" \
+  --repository "$repo" --ns "$namespace" --keyfile "$recovery/key-A.json"
+(cd "$recovery/restored-A" && sha256sum -c "$recovery/marker.sha256")
 ```
 
-Check that the listing shows `drill.pxar` as encrypted. For the negative control, enter the correct passphrase for the newly generated **wrong** key. Record the actual restore error. An authentication, TLS or connectivity error makes the negative control inconclusive. Fix access and repeat before proceeding. If the first restore leaves an output directory behind, leave it separate from the positive test.
+Require `marker.txt: OK` and a successful command exit. Confirm the archive is encrypted in its file listing. A healthy datastore verification task is valuable but does not replace proving you can retrieve the client-side decryption material.
 
-## 4. Recover the key and verify the file
+Use a separate newly generated key and a new restore directory for a negative test. Require a key/decryption mismatch error after valid PBS authentication and TLS. A network or login failure is inconclusive. Never test missing-key recovery by deleting your only real key.
 
-Retrieve `original.json` and its passphrase through the offline process. Copy the file to `$recovery/original.json` with owner-only permissions, and put the trusted fixture checksum in `$recovery/fixture.sha256`. Run the restore into a new path.
+## Rotate keys without stranding older backups
 
-```bash
-chmod 600 "$recovery/original.json"
-proxmox-backup-client restore "$snapshot" drill.pxar "$recovery/restored" \
-  --repository "$repo" --ns "$namespace" --keyfile "$recovery/original.json"
+A passphrase change on a key file and creation of a new backup-encryption key are different operations. The former changes how that key file is unlocked; the latter establishes a new generation for future backups. Old snapshots still require the key that encrypted them.
 
-(cd "$recovery/restored" && sha256sum -c "$recovery/fixture.sha256")
-```
+For this test, return to the writer, create `key-B.json` with `proxmox-backup-client key create`, and write another archive with `--keyfile "$work/key-B.json"`. Use a clearly identified new test backup ID if you want to keep generations visibly separate. Add B and its passphrase retrieval instructions to the kit while retaining A.
 
-Expect `fixture.txt: OK`. Record the snapshot, client version, wrong-key error, checksum result and elapsed time from the start of retrieval. Record where the operator got stuck without including any secret values. If the restore fails with the recovered key, compare the snapshot and kit identifiers first. Check for an older snapshot that predates a key rotation and for a passphrase that belongs to a different key file.
+Restore **one exact snapshot from each generation** on the clean recovery host, using the matching key and separate output directories. Check both against their trusted marker checksum. Record the snapshot-to-key mapping and ensure the off-site sync filters include both groups if you separated them.
 
-After the drill, return the media to custody and dispose of the test VMs or remove their temporary files according to the lab's storage policy. Ordinary deletion can leave copies in VM snapshots and backups, so use disposable encrypted storage for the recovery workspace and exclude it from routine backups. Ask the lab datastore owner to remove the disposable snapshot under the lab retention policy. Repeat the drill after changes to keys, custodians, TLS trust or access routes.
+Keep A for as long as any retained snapshot, off-site copy, tape or export still needs it. New-key backups can change deduplication behavior and capacity needs; check storage before a broad cutover. Preview retention at the destination so it does not silently remove the last recovery point you intended to keep.
 
-## References
+## Troubleshoot the missing dependency
 
-- [Proxmox Backup Client usage and client-side encryption](https://pbs.proxmox.com/docs/backup-client.html)
-- [Proxmox Backup Client command reference](https://pbs.proxmox.com/docs/proxmox-backup-client/man1.html)
-- [PBS authentication realms and datastore roles](https://pbs.proxmox.com/docs/user-management.html)
+| Failure | First checks |
+|---|---|
+| Cannot list snapshots | Reader ACL, token-parent ACL, namespace, network and TLS trust |
+| Correct login; wrong archive | Exact snapshot path and archive name from `snapshot files` |
+| Decryption fails | Key generation, passphrase and snapshot-to-key mapping |
+| Checksum differs | Correct snapshot and trusted baseline, then restore/log errors |
+| Kit reachable only through SSO | Replace that dependency and repeat from a clean local account |
+
+Do not weaken certificate checks to get past a recovery failure. Preserve error logs without secrets and identify whether the failed boundary was access, retrieval, decryption or restored content.
+
+Return offline media to custody. Retire test snapshots only through the test namespace's reviewed retention process; preserve the keys for any snapshots kept. Private scratch can be captured in VM snapshots/backups, so use disposable encrypted recovery storage with an explicit disposal policy.
+
+The completed record should identify the reader, client/server versions, exact snapshot, key generation, checksum result, retrieval time and unresolved dependency. Repeat after identity, network, certificate, key or custody changes. Extend this evidence with an isolated guest/application restore before treating it as a complete disaster-recovery test.
+
+## Official references
+
+- [PBS client usage, repositories and encryption](https://pbs.proxmox.com/docs/backup-client.html)
+- [PBS key, snapshot and restore commands](https://pbs.proxmox.com/docs/proxmox-backup-client/man1.html)
+- [Local realms, roles and token privilege separation](https://pbs.proxmox.com/docs/user-management.html)
 - [PBS namespace permissions](https://pbs.proxmox.com/docs/storage.html#namespace-permissions)
+- [Off-site sync scope](https://pbs.proxmox.com/docs/managing-remotes.html)
