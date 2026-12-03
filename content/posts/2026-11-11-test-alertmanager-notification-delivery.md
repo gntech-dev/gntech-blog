@@ -1,160 +1,231 @@
 ---
-title: "Test Alertmanager Delivery When an Alert Never Reaches You"
-description: "Send an isolated Alertmanager API test alert, capture its firing and resolved webhooks, and locate the failure between rule evaluation and notification delivery."
-date: 2026-11-11T00:00:00-04:00
+title: Deploy Prometheus Alerts That Reach Your Inbox
+description: Configure persistent Prometheus and Alertmanager services, deliver firing and recovery emails, and
+  troubleshoot routing and maintenance changes.
+date: 2026-11-11 00:00:00-04:00
 draft: false
 ShowToc: true
-tags: [prometheus, alertmanager, observability, troubleshooting, homelab]
-keywords: [Alertmanager webhook test, Alertmanager API v2, missing notification, alert routing]
-summary: "Use a loopback webhook to verify the delivery path without paging anyone, then trace a real alert from the evaluator to its receiver."
+tags:
+- prometheus
+- alertmanager
+- observability
+- troubleshooting
+- homelab
+keywords:
+- Alertmanager webhook test
+- Alertmanager API v2
+- missing notification
+- alert routing
+summary: Configure persistent Prometheus and Alertmanager services, deliver firing and recovery emails, and troubleshoot
+  routing and maintenance changes.
 cover:
-  image: "/images/posts/alertmanager-notification-test/featured.webp"
-  alt: "Amber indicator on a dark operations bench beside a compact network rack."
-  caption: "AI-generated editorial artwork."
+  image: /images/posts/alertmanager-notification-test/featured.webp
+  alt: Amber indicator on a dark operations bench beside a compact network rack.
+  caption: AI-generated editorial artwork.
   relative: false
+lastmod: '2026-12-03T10:00:00-04:00'
 ---
 
-A firing rule tells you the evaluator detected a condition. A received notification tells you that the event also reached Alertmanager, matched a route, survived any suppression rules, and reached the destination. When an alert goes missing, test these stages independently.
+A green monitoring dashboard is little help when nobody receives the outage warning. This guide connects Prometheus rules to Alertmanager and an SMTP mailbox, then verifies the complete path with one temporary rule. It also gives you a usable configuration-change and maintenance workflow.
 
-This lab uses an isolated Alertmanager instance and a Python webhook receiver on a Linux test host. Install Alertmanager and its matching amtool, plus Python 3, Bash, curl, and the usual Linux utilities. Use an ordinary account. Both listeners are on loopback and use disposable state. There is no production paging route or credential in the example.
+Use a dedicated Linux monitoring VM with Docker Engine and the Compose plugin, Bash, curl and SSH. You need an SMTP account permitted to send application notifications over STARTTLS, its server/port and an inbox you control. This example uses port 587 and password authentication; an account requiring OAuth instead needs a compatible receiver or relay. Do not assume Microsoft 365 permits SMTP password authentication for your tenant.
 
-## 1. Start a local webhook capture
+The web interfaces bind only to loopback. Access them through SSH; production target collection needs an approved private or authenticated network path. There is no public metrics or administration endpoint in this setup.
 
-Check that ports 19093 and 18084 are available. In a first terminal, create a temporary directory and note the path printed by `pwd`.
+**Preparation:** official configuration references were reviewed for this revision. The deployment and external SMTP delivery remain to be exercised on the selected images. A successful build does not establish email delivery.
+
+## Understand the two services
+
+| Component | Responsibility | Persistent data |
+|---|---|---|
+| Prometheus | Scrape targets and evaluate rules | Time-series database |
+| Alertmanager | Group, route, silence and deliver notifications | Silences and notification history |
+| SMTP service | Accept and transport email | Provider-specific delivery records |
+
+Prometheus sends alerts to the **Compose service name** `alertmanager:9093`. A browser on your laptop uses an SSH-forwarded localhost port. Neither address is a public hostname. A firing Prometheus rule, an Alertmanager alert and a received message are three different checkpoints.
+
+## Create a persistent deployment
+
+Use a new directory so these commands cannot replace an existing monitoring configuration. In a Bash shell with permission to administer Docker:
 
 ```bash
-ss -ltn '( sport = :19093 or sport = :18084 )'
-lab="$(mktemp -d /tmp/gntech-notify.XXXXXX)"
-cd "$lab" || exit 1
-pwd
-
-cat > capture.py <<'PY'
-from http.server import BaseHTTPRequestHandler, HTTPServer
-import json
-from pathlib import Path
-
-class Capture(BaseHTTPRequestHandler):
-    def do_POST(self):
-        if self.path != "/alerts":
-            self.send_error(404)
-            return
-        try:
-            size = int(self.headers.get("Content-Length", "0"))
-            if not 0 < size <= 65536:
-                raise ValueError("invalid payload length")
-            payload = json.loads(self.rfile.read(size))
-            if not isinstance(payload, dict) or "alerts" not in payload:
-                raise ValueError("missing alert list")
-        except (ValueError, TypeError):
-            self.send_error(400)
-            return
-        with Path("received.jsonl").open("a", encoding="utf-8") as output:
-            output.write(json.dumps(payload) + "\n")
-        self.send_response(204)
-        self.end_headers()
-
-HTTPServer(("127.0.0.1", 18084), Capture).serve_forever()
-PY
-
-python3 capture.py
+umask 077
+mkdir -m 0700 monitoring-alerts
+cd monitoring-alerts
+mkdir rules secrets
+read -r -p 'Reviewed Prometheus image, including release tag or digest: ' prometheus_image
+read -r -p 'Reviewed Alertmanager image, including release tag or digest: ' alertmanager_image
+test -n "$prometheus_image" && test -n "$alertmanager_image"
+printf 'PROMETHEUS_IMAGE=%s\nALERTMANAGER_IMAGE=%s\n' \
+  "$prometheus_image" "$alertmanager_image" > .env
+read -r -s -p 'SMTP application password: ' smtp_password
+printf '\n'
+printf '%s' "$smtp_password" > secrets/smtp-password
+unset smtp_password
+chmod 755 rules
+chmod 644 secrets/smtp-password
 ```
 
-## 2. Start an isolated Alertmanager
+Choose maintained releases from the official Prometheus and Alertmanager release pages; use `prom/prometheus` and `prom/alertmanager` images for the respective fields. Record the exact digests after pulling. Selecting releases is a deliberate deployment input, not a reason to use an unreviewed `latest` tag.
 
-In a second terminal, replace the placeholder with the printed directory. The child route sends only alerts labeled `purpose="notification-lab"` to the capture. The default receiver has no integrations.
+The password file is readable inside the container. Its parent project directory remains mode 0700 on the host. Docker administrators can still read mounted secrets. Do not put this directory into a public repository or print expanded configuration in support logs.
 
-```bash
-cd /tmp/gntech-notify.REPLACE || exit 1
-mkdir -p state
+Save as `compose.yaml`:
 
-cat > alertmanager.yml <<'YAML'
+```yaml
+name: monitoring-alerts
+services:
+  prometheus:
+    image: ${PROMETHEUS_IMAGE:?Select a reviewed image}
+    restart: unless-stopped
+    ports: ["127.0.0.1:9090:9090"]
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./rules:/etc/prometheus/rules:ro
+      - prometheus-data:/prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+  alertmanager:
+    image: ${ALERTMANAGER_IMAGE:?Select a reviewed image}
+    restart: unless-stopped
+    ports: ["127.0.0.1:9093:9093"]
+    volumes:
+      - ./alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - ./secrets/smtp-password:/run/secrets/smtp-password:ro
+      - alertmanager-data:/alertmanager
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+      - --cluster.listen-address=
+volumes:
+  prometheus-data:
+  alertmanager-data:
+```
+
+Save as `prometheus.yml`:
+
+```yaml
+global:
+  scrape_interval: 30s
+  evaluation_interval: 30s
+  external_labels:
+    site: lab
+rule_files:
+  - /etc/prometheus/rules/*.yml
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+```
+
+Save as `alertmanager.yml`, replacing **all four** email/server examples with values for your account:
+
+```yaml
+global:
+  smtp_smarthost: smtp.example.com:587
+  smtp_from: monitoring@example.com
+  smtp_auth_username: monitoring@example.com
+  smtp_auth_password_file: /run/secrets/smtp-password
+  smtp_require_tls: true
 route:
-  receiver: discard
-  group_by: [alertname]
-  group_wait: 1s
-  group_interval: 5s
-  repeat_interval: 10m
-  routes:
-    - receiver: capture
-      matchers:
-        - 'purpose="notification-lab"'
-
+  receiver: operators
+  group_by: [site, alertname, instance]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
 receivers:
-  - name: discard
-  - name: capture
-    webhook_configs:
-      - url: http://127.0.0.1:18084/alerts
+  - name: operators
+    email_configs:
+      - to: your-inbox@example.com
         send_resolved: true
-YAML
-
-amtool check-config alertmanager.yml &&
-alertmanager --config.file=alertmanager.yml --storage.path=state \
-  --web.listen-address=127.0.0.1:19093 --cluster.listen-address=
 ```
 
-The short grouping intervals are for the lab. A production notification may arrive later because of grouping, delivery retries, or routing policy. An alert that resolves before the initial group wait can finish without a firing notification.
+Keep the initial routing tree small. `group_wait` delays the first notification so related events can arrive; `group_interval` controls opportunities for updates to an existing group; `repeat_interval` controls reminders. A five-minute group interval can delay a recovery message. `resolve_timeout` is not the normal tuning control for Prometheus alerts, which carry end times.
 
-## 3. Test firing and resolution separately
+## Validate configuration before starting
 
-In a third terminal, use the lab directory and check readiness. Create a sender that submits the same labels and start time for both states. A future end time gives the test alert an expiry if you leave the lab running.
+Make only the mounted configuration files readable, then validate with the binaries from the selected images:
 
 ```bash
-cd /tmp/gntech-notify.REPLACE || exit 1
-curl --fail --silent --show-error http://127.0.0.1:19093/-/ready
-started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-send_lab_alert() {
-  python3 - "$started" "$1" <<'PY' |
-import datetime
-import json
-import sys
-
-start, state = sys.argv[1:]
-now = datetime.datetime.now(datetime.timezone.utc)
-end = now + datetime.timedelta(minutes=5) if state == "firing" else now
-print(json.dumps([{
-    "labels": {"alertname": "GntechDeliveryLab", "purpose": "notification-lab"},
-    "annotations": {"summary": "Disposable notification test"},
-    "startsAt": start,
-    "endsAt": end.isoformat(timespec="seconds"),
-}]))
-PY
-  curl --fail --silent --show-error --max-time 5 \
-    -H 'Content-Type: application/json' --data-binary @- \
-    http://127.0.0.1:19093/api/v2/alerts
-}
-
-send_lab_alert firing
+chmod 644 prometheus.yml alertmanager.yml
+docker compose config --quiet
+docker compose pull
+docker compose run --rm --no-deps --entrypoint /bin/promtool \
+  prometheus check config /etc/prometheus/prometheus.yml
+docker compose run --rm --no-deps --entrypoint /bin/amtool \
+  alertmanager check-config /etc/alertmanager/alertmanager.yml
+docker compose up -d
+docker compose ps
+curl --fail http://127.0.0.1:9090/-/ready
+curl --fail http://127.0.0.1:9093/-/ready
 ```
 
-Wait for the firing webhook to appear before sending resolution. Keep the same shell so `started` and the function are preserved.
+Readiness is the beginning of verification. Record the image IDs/digests with `docker compose images` and `docker image inspect` for your selected image references. Validate again whenever you change a release.
+
+On your laptop, open a separate SSH session, replacing the login and host:
 
 ```bash
-python3 - <<'PY'
-import json
-from pathlib import Path
-for line in Path("received.jsonl").read_text().splitlines():
-    entry = json.loads(line)
-    print(entry["receiver"], entry["status"], entry["groupLabels"])
-PY
+ssh -N -L 19090:127.0.0.1:9090 -L 19093:127.0.0.1:9093 ops@monitor.example.com
 ```
 
-Look for receiver `capture`, status `firing`, and alert name `GntechDeliveryLab`. Then run `send_lab_alert resolved` and repeat the capture check after the next grouping interval. The expected evidence is a second notification with status `resolved`. A successful API request alone only confirms that Alertmanager accepted the alert.
+Open `http://127.0.0.1:19090` and `http://127.0.0.1:19093`. Keep the SSH session running. Public URLs in notification links need a separately secured external URL configuration; the local defaults here are for administration through the tunnel.
 
-## 4. Trace a missing production notification
+## Verify a firing message and its recovery
 
-| Evidence | Where to investigate next |
-| --- | --- |
-| Rule never fires | Inspect the query, evaluation errors, labels, and pending duration. |
-| Rule fires but Alertmanager lacks the alert | Check the evaluator's Alertmanager target, connectivity, and alert relabeling. |
-| Alertmanager has the alert but the destination sees nothing | Inspect matching routes, silences, inhibition, mute intervals, and delivery errors. |
-| Webhook arrives but no one is notified | Check the integration downstream of the webhook, including its permissions and routing. |
+Save a temporary `rules/delivery-test.yml`:
 
-The direct API test starts at Alertmanager. Use a real test rule and representative telemetry to check the full path from the evaluator. For a related test of data delivery, see the [log destination outage guide](/posts/2026-11-10-test-log-delivery-during-destination-outage/).
+```yaml
+groups:
+  - name: delivery-test
+    rules:
+      - alert: TutorialDelivery
+        expr: vector(1)
+        for: 1m
+        labels:
+          severity: warning
+          service: monitoring-test
+        annotations:
+          summary: "Planned notification delivery test"
+          description: "Confirm receipt, then disable the temporary rule to test recovery."
+```
 
-Stop Alertmanager and the capture with Ctrl+C in their own terminals. Keep the captured payloads if needed for review. Use a fresh temporary directory for another run so old notifications and state cannot affect your results.
+Set its mode to 0644, rerun the Prometheus configuration check, and restart only Prometheus with `docker compose restart prometheus`. In the UI, observe pending then firing. Confirm Alertmanager sees `TutorialDelivery`. Finally, record the actual message in your mailbox, including its arrival time.
+
+After the firing email arrives, change only the expression to `vector(0) > 1`, validate, and restart Prometheus again. This produces no alert samples and lets the same rule resolve. Wait through evaluation and group processing, then confirm the **resolved email**. Do not create a silence for this part of the test: silence suppresses delivery rather than proving recovery.
+
+Once both messages are recorded, remove only the temporary rule file and validate/restart again. Add real target jobs and rules to this directory. For a Linux exporter, `up{job="linux"} == 0` detects configured targets that cannot be scraped; inventory checks are also needed when a target is removed entirely. Keep changing values such as error text in annotations, not identity labels.
+
+## Maintain the service without losing state
+
+Create maintenance silences from Alertmanager's UI with exact `site`, `instance` and relevant alert matchers, a short expiry, an owner and a reason. Preview matching alerts. A silence for one host must not hide a peer's outage. On expiry, check both the actual service and notification eligibility; expiry does not repair a fault.
+
+Preserve both named volumes across container replacements. A clean Alertmanager restart with empty storage is not the same as preserving silence and notification state. Before an update, back up configuration, secrets through your protected process, and application-consistent persistent state. Record current images and verify a restore separately.
+
+For a routing change, copy the known-good file before editing, validate the candidate with matching `amtool`, then restart only Alertmanager. Confirm readiness **and a delivered test**. If it fails, restore the known-good file, validate and restart again. A valid file can still route to the wrong receiver; `amtool config routes test --config.file=... --verify.receivers=operators severity=warning site=lab` is a useful policy check, not proof of SMTP delivery.
+
+| Symptom | Investigate |
+|---|---|
+| Rule never becomes firing | Expression result, `for`, evaluation errors and loaded rule files |
+| Rule fires; Alertmanager has no alert | Service name, network, alertmanager target and Prometheus logs |
+| Alertmanager sees alert; no email | Silences, inhibition, receiver match, SMTP auth/TLS and delivery logs |
+| Email arrives late | Pending duration, grouping/repeat settings, receiver errors and retries |
+| Recovery absent | Rule actually resolved, same labels, `send_resolved`, group processing and provider delivery |
+
+Use `docker compose logs --since 10m prometheus alertmanager` and the SMTP provider's delivery records. Redact addresses and credentials before sharing. HTML templates should escape annotation data; a useful basic message is better than an elaborate untested template.
+
+Before relying on the service, test a real target outage and add an independently hosted watchdog. A monitoring host that loses power cannot warn through itself.
 
 ## Official references
 
-- [Alertmanager API clients](https://prometheus.io/docs/alerting/latest/clients/)
-- [Alertmanager routing, timing, and webhook configuration](https://prometheus.io/docs/alerting/latest/configuration/)
-- [Python HTTP server](https://docs.python.org/3/library/http.server.html)
+- [Prometheus configuration and rule files](https://prometheus.io/docs/prometheus/latest/configuration/configuration/)
+- [Alert rule lifecycle and labels](https://prometheus.io/docs/prometheus/latest/configuration/alerting_rules/)
+- [Alertmanager routing, SMTP, timing and inhibition](https://prometheus.io/docs/alerting/latest/configuration/)
+- [Alertmanager management interfaces](https://prometheus.io/docs/alerting/latest/management_api/)
+- [Compose service and volume configuration](https://docs.docker.com/reference/compose-file/services/)
+- [Prometheus releases](https://github.com/prometheus/prometheus/releases) and [Alertmanager releases](https://github.com/prometheus/alertmanager/releases)
