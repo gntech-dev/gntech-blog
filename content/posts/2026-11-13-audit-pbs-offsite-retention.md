@@ -1,130 +1,140 @@
 ---
-title: "Audit Proxmox Backup Sync Filters and Off-Site Retention"
-description: "Compare exact PBS snapshot paths across sites and preview destination pruning before changing retention."
-date: 2026-11-13T00:00:00-04:00
+title: Configure Off-Site Proxmox Backup Sync, Retention and Restore Verification
+description: Set up a destination-owned PBS pull job, scope its credentials and namespaces, verify copied snapshots,
+  and preview retention before scheduling.
+date: 2026-11-13 00:00:00-04:00
 draft: false
 ShowToc: true
-tags: [proxmox, backup, disaster-recovery, homelab]
-keywords: [PBS sync group filters, off-site backup retention, PBS prune dry run]
-summary: "Use two disposable backup groups to distinguish a snapshot that never arrived from one that the off-site prune policy would remove."
+tags:
+- proxmox
+- backup
+- disaster-recovery
+- homelab
+keywords:
+- PBS sync group filters
+- off-site backup retention
+- PBS prune dry run
+summary: Set up a destination-owned PBS pull job, scope its credentials and namespaces, verify copied snapshots,
+  and preview retention before scheduling.
 cover:
-  image: "/images/posts/pbs-offsite-retention/featured.webp"
-  alt: "Two backup appliances on shelves lit by warm amber and cool blue light."
-  caption: "AI-generated editorial artwork."
+  image: /images/posts/pbs-offsite-retention/featured.webp
+  alt: Two backup appliances on shelves lit by warm amber and cool blue light.
+  caption: AI-generated editorial artwork.
   relative: false
+lastmod: '2026-12-03T10:00:00-04:00'
 ---
 
-A successful sync job can copy every snapshot it was asked to copy and still leave out the one you need. A second job may then prune older recovery points at the destination. To find the difference, compare the actual snapshot paths after a controlled sync and preview the destination's prune policy against those same paths.
+An off-site backup should survive more than a failed disk. It needs a reachable recovery server, the intended snapshots, independent retention and a restore procedure that still works when the primary site is unavailable. This guide configures a pull sync between two existing PBS servers and verifies the result from the recovery side.
 
-This lab extends the [off-site recovery design in Part 10](/posts/2026-11-04-gntech-infrastructure-part-10-backup-disaster-recovery/). It focuses on two backup groups that represent the old and new generations of a key rotation. You can use unencrypted disposable fixtures to test the selection and retention mechanics. If you use encrypted snapshots, keep both corresponding keys and finish with a restore from the destination. The observations below are expected results for a PBS 4.2 lab.
+Use supported PBS 4.2 installations at separate sites, each with an existing datastore and sufficient free space. The destination must reach the source's HTTPS service on TCP 8007 through a restricted, authenticated network path. You need PBS administrator access for initial configuration, a Linux client with `proxmox-backup-client`, and a small disposable backup group. No production pruning is performed in this walkthrough.
 
-## 1. Seed two groups in an isolated namespace
+**Preparation:** settings and command syntax were reviewed against official PBS documentation. The two-server sync and restores still need an integration run; successful outcomes below are criteria to record, not claimed GNTECH deployment results.
 
-Use two PBS instances, a source datastore with an empty namespace called `retention-source`, and a destination datastore with an empty namespace called `retention-target`. Set up a remote on the destination with independently verified TLS trust and read access to the source namespace. Use a separate lab writer on the source and keep scheduled jobs away from both lab namespaces during the exercise.
+## Decide which server owns the transfer
 
-From a Linux lab client with `proxmox-backup-client`, replace the example repository with the source writer's repository. Use trusted TLS for both servers. Enter account passwords at the prompts.
+The destination initiates the pull. Source-side credentials stored at the destination grant read access to the selected source namespace. They do not need permission to prune or change source backups. Separately, the local sync owner must be allowed to write the destination and use the configured remote.
 
-```bash
-set -e
-umask 077
-work="$(mktemp -d)"
-mkdir "$work/fixture"
-source_repo='lab-writer@pbs@pbs-source.example:lab-store'
+| Example | Meaning |
+|---|---|
+| `pbs-source.example:primary` | Source PBS and datastore |
+| `production` | Source namespace |
+| `pbs-recovery.example:offsite` | Destination PBS and datastore |
+| `from-primary` | Destination namespace |
+| `vm/101` | One deliberately selected guest group |
 
-for sample in old new-first new-second; do
-  group="rotation-${sample%%-*}"
-  printf '%s\n' "$sample" > "$work/fixture/marker.txt"
-  proxmox-backup-client backup "fixture.pxar:$work/fixture" \
-    --backup-id "$group" --backup-type host --crypt-mode none \
-    --repository "$source_repo" --ns retention-source
-  sleep 2
-done
-```
+Substitute your names throughout. Namespace depth zero makes the initial scope explicit; recursive namespace copying should be an intentional later choice. Keep management and recovery login access independent of the primary identity service.
 
-Record the exact snapshot paths from the source. There should be one in `host/rotation-old` and two in `host/rotation-new`. Those three paths are the baseline.
+## Create scoped identities and a remote
 
-## 2. Make a filter omission visible
+On the source, create a local `pbs` user such as `offsite-read@pbs` and a privilege-separated API token. Grant **both** parent and token `DatastoreReader` on `/datastore/primary/production`. This reads the intended content even if another backup account owns the group. Protect the token secret; it can read the permitted backup contents.
 
-On the **destination** PBS, create a manual pull sync job. Select the source remote and datastore, map `retention-source` to `retention-target`, and set namespace depth to zero. Leave **Remove Vanished**, **Encrypted Only**, and **Verified Only** off for this fixture, and leave **Transfer Last** unset. In the group filter, include only the exact group `host/rotation-new`. Run the job and inspect its task log.
+On the destination, create `offsite-sync@pbs`. Grant `DatastoreBackup` on `/datastore/offsite/from-primary` and `RemoteSyncOperator` on `/remote/primary-site/primary` after adding the remote. Select this same identity as the sync owner. The configuring administrator may need additional configuration privileges; these runtime grants are not a recipe for allowing an unprivileged user to create arbitrary jobs or change owners. Review effective permissions in PBS rather than compensating with a root-scoped Admin grant.
 
-On the lab client, use accounts that can list both groups in their respective namespaces. Replace both repository values and run this after the job finishes.
+In the destination's **Configuration → Remotes**, add `primary-site` with the source address, token identity and token secret. Supply the source TLS fingerprint obtained through an already trusted console, or use valid CA trust as supported by your deployment. Do not approve an unknown fingerprint from an untrusted path.
 
-```bash
-source_read='lab-reader@pbs@pbs-source.example:lab-store'
-target_read='lab-reader@pbs@pbs-target.example:lab-store'
+Before making a schedule, confirm the source group contains a completed disposable snapshot. In the source datastore's Content view, record its group, exact UTC timestamp and encryption status. Avoid using a live business guest for your first filter/retention tests.
 
-proxmox-backup-client snapshot list --repository "$source_read" \
-  --ns retention-source --output-format json > "$work/source.json"
-proxmox-backup-client snapshot list --repository "$target_read" \
-  --ns retention-target --output-format json > "$work/target.json"
+## Configure and run one manual pull
 
-python3 - "$work/source.json" "$work/target.json" <<'PY'
-import json
-import sys
-from datetime import datetime, timezone
+Create a sync job on the **destination**, using its Datastore → Sync Jobs view:
 
-def paths(filename):
-    with open(filename, encoding="utf-8") as stream:
-        snapshots = json.load(stream)
-    result = set()
-    for snapshot in snapshots:
-        stamp = datetime.fromtimestamp(snapshot["backup-time"], timezone.utc)
-        result.add(f'{snapshot["backup-type"]}/{snapshot["backup-id"]}/{stamp:%Y-%m-%dT%H:%M:%SZ}')
-    return result
+| Field | Initial setting |
+|---|---|
+| Direction | Pull |
+| Remote and remote datastore | `primary-site`, `primary` |
+| Remote namespace | `production` |
+| Local datastore and namespace | `offsite`, `from-primary` |
+| Maximum namespace depth | `0` |
+| Group filter | Exact include `vm/101` |
+| Owner | `offsite-sync@pbs` |
+| Schedule | Manual for first verification |
+| Remove Vanished | Disabled |
+| Transfer Last | Unset for the first complete transfer |
+| Verified Only / Encrypted Only | Disabled for the initial disposable fixture; choose deliberately afterward |
 
-source, target = map(paths, sys.argv[1:])
-for label, entries in (("Only at source", source - target), ("Only at destination", target - source)):
-    print(label)
-    print("\n".join(sorted(entries)) or "(none)")
-PY
-```
+Run the job manually and read its complete task log. Check that the selected namespace and group appear and that a snapshot was actually copied. `TASK OK` with zero selected groups is not evidence that your guest has an off-site recovery point.
 
-Expect the old snapshot under **Only at source** even if the job reports success. Add an exact include for `host/rotation-old` alongside the existing new-group include. Run the same job again and repeat the comparison. Both lists should now be empty. A blank comparison is meaningful only after confirming that the source listing contains all three fixture snapshots and that the credentials can see both groups.
+The remote can expose only what its configured user/token can read. A source token with backup-owner-limited rights may hide groups owned by another account. Check that boundary before blaming the filter.
 
-Group filters select groups. **Transfer Last** caps snapshots transferred per selected group. A low cap can omit earlier snapshots on the first sync even if both group filters are correct. See the [PBS sync settings](https://pbs.proxmox.com/docs/managing-remotes.html).
+## Verify inventory from the recovery side
 
-## 3. Preview the destination prune policy
-
-Use a lab account authorized to prune the target namespace. Keep the preview flag in place. Run the command once per group, replacing the example repository with the destination account.
+Create separate read-only identities for inspection. From the Linux client, use trusted TLS and enter passwords at the prompts:
 
 ```bash
-target_prune='lab-pruner@pbs@pbs-target.example:lab-store'
-for group in host/rotation-old host/rotation-new; do
-  proxmox-backup-client prune "$group" --repository "$target_prune" \
-    --ns retention-target --keep-last 1 --dry-run
-done
+source_repo='inspect@pbs@pbs-source.example:primary'
+target_repo='inspect@pbs@pbs-recovery.example:offsite'
+proxmox-backup-client snapshot list 'vm/101' \
+  --repository "$source_repo" --ns production
+proxmox-backup-client snapshot list 'vm/101' \
+  --repository "$target_repo" --ns from-primary
 ```
 
-| Group | Expected preview with `keep-last 1` |
-| --- | --- |
-| Old generation | Keep its only snapshot. |
-| New generation | Keep the newest snapshot and mark the earlier one for removal. |
+Compare the **exact intended timestamps**, not just total snapshot counts. A destination can legitimately retain older snapshots that the source has already pruned. Conversely, a low Transfer Last setting can omit earlier history during the first sync even when the group selection is correct.
 
-Prune applies per group. An old generation stored in its own group can therefore remain indefinitely under a keep-last rule. If both key generations are in the **same** group, that rule can instead remove the final snapshot that needs the old key. Preview the actual production policy against the actual destination group layout before approving a change. Include any broader prune job whose namespace scope covers the target.
+For a small scope test, create two disposable host groups with the client, include only one, run the job, and show that the excluded group does not arrive. Then add its exact include and verify it does. Do not alter production filters just to create a failure for this test.
 
-If you protect a required snapshot at the source, check its status independently at the destination. PBS does not copy the protected flag through sync. With **Remove Vanished** enabled, a pull job can also remove eligible destination snapshots that disappeared from the source. Leave it disabled for this independent-retention exercise. See the [PBS pruning and protection documentation](https://pbs.proxmox.com/docs/backup-client.html#pruning-and-removing-backups).
+Once the guest snapshot is visible at the destination, use PVE's PBS storage integration to restore a disposable guest to a new VM ID, leave automatic start/live restore off, and isolate its network before boot. For a small `host/...` archive instead, use `snapshot files`, then `restore` with the exact archive name and matching encryption key. Verify known content. A completed sync or verification task does not prove that your recovery operator can decrypt or boot the backup.
 
-## 4. Record what the audit proves
+## Preview destination retention
 
-Save the source and destination snapshot lists, sync job configuration, and prune preview. If the production objective is to retain one restore point from each encryption generation, name those exact paths in the record. Restore the old snapshot and the newest snapshot from the destination. Use the exact paths from the comparison.
+Retention at the destination should reflect its recovery objective, not blindly duplicate source cleanup. Using an account permitted to prune that test group, inspect a non-destructive preview:
 
 ```bash
-read -r -p 'Old snapshot path: ' old_snapshot
-read -r -p 'Newest snapshot path: ' new_snapshot
-proxmox-backup-client restore "$old_snapshot" fixture.pxar "$work/restore-old" \
-  --repository "$target_read" --ns retention-target --crypt-mode none
-proxmox-backup-client restore "$new_snapshot" fixture.pxar "$work/restore-new" \
-  --repository "$target_read" --ns retention-target --crypt-mode none
-printf '%s\n' old | cmp - "$work/restore-old/marker.txt"
-printf '%s\n' new-second | cmp - "$work/restore-new/marker.txt"
+prune_repo='retention-operator@pbs@pbs-recovery.example:offsite'
+proxmox-backup-client prune 'vm/101' \
+  --repository "$prune_repo" --ns from-primary \
+  --keep-last 3 --keep-daily 7 --keep-weekly 4 --dry-run
 ```
 
-Both comparisons should exit successfully. For encrypted data, use `--keyfile` with the matching recovery key in each command and omit `--crypt-mode none`.
+These are illustrative recovery tiers, not a universal storage plan. Inspect which actual snapshot paths would be retained and removed before creating a prune job. Check every existing prune job whose namespace scope could include this group.
 
-To undo the lab configuration, remove the manual sync job and have the lab owner clean up the disposable namespaces after reviewing their contents. No actual prune is needed for this exercise.
+PBS retention applies per group. A group with only an old key generation can retain its last snapshot indefinitely under a keep-last rule; two generations in the same group can have a different outcome. Preserve keys for every retained encrypted snapshot. Source protection flags are not copied by sync, so set and verify required protection independently at the destination.
 
-## References
+Keep **Remove Vanished disabled** when the destination is intended to retain recovery history independently of source deletion. Enabling it changes that deletion relationship and requires extra prune permissions. Pruning removes snapshot references; garbage collection later reclaims unreferenced chunks. Neither should be used as an improvised emergency fix for misunderstood retention.
 
-- [PBS remotes and sync jobs](https://pbs.proxmox.com/docs/managing-remotes.html)
-- [PBS command reference](https://pbs.proxmox.com/docs/command-syntax.html)
-- [PBS prune jobs and scope](https://pbs.proxmox.com/docs/maintenance.html#prune-jobs)
+## Schedule the verified workflow
+
+After a successful manual sync and isolated restore:
+
+1. Schedule source backups to finish before the intended pull window. For example, a 01:00 backup does not guarantee completion by 01:30; use observed durations and alerts for missed freshness.
+2. Set a pull schedule with enough headroom for transfer time and source availability. Record the source/destination timezone assumptions.
+3. Schedule destination verification and reviewed retention/garbage collection so heavy jobs do not all compete at once.
+4. Monitor the actual age of each expected off-site group, failed sync tasks and the date of a successful restore. A last-job-success flag alone is insufficient.
+5. Repeat a recovery using destination credentials and independent key access, without the primary site in the path.
+
+| Symptom | Investigate |
+|---|---|
+| Successful job copies nothing | Remote ACL, exact group filter, namespace mapping, verification/encryption filters |
+| Newest snapshot absent | Source backup completion, sync schedule/task, Transfer Last and destination capacity |
+| Destination history disappears | Remove Vanished and all applicable prune jobs |
+| Snapshot lists correctly but restore fails | Reader privileges, encryption key generation, certificate trust and archive integrity |
+
+Before changing the job, save its configuration and current inventory. If a change fails, disable its schedule, restore the known-good settings and run a controlled manual sync. Do not delete the datastore or prune snapshots to “reset” synchronization. Retire disposable test groups through their own reviewed retention process after the evidence is recorded.
+
+## Official references
+
+- [PBS remotes, sync permissions, filters and namespaces](https://pbs.proxmox.com/docs/managing-remotes.html)
+- [PBS roles and token privilege separation](https://pbs.proxmox.com/docs/user-management.html)
+- [Client listing, restore and prune commands](https://pbs.proxmox.com/docs/proxmox-backup-client/man1.html)
+- [Retention, verification and garbage collection](https://pbs.proxmox.com/docs/maintenance.html)
+- [Backup client encryption and snapshot protection](https://pbs.proxmox.com/docs/backup-client.html)
