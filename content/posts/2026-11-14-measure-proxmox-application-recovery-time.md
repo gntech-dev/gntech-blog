@@ -1,115 +1,128 @@
 ---
-title: "Measure Proxmox Recovery Time Until the Application Works"
-description: "Time a full off-site VM restore through the first successful HTTP response with the expected data."
-date: 2026-11-14T00:00:00-04:00
+title: Restore a Proxmox Service and Measure When Users Can Use It
+description: Restore an off-site VM into an isolated network, verify real Gitea repository data, and measure recovery
+  through a successful authenticated workflow.
+date: 2026-11-14 00:00:00-04:00
 draft: false
 ShowToc: true
-tags: [proxmox, backup, disaster-recovery, monitoring]
-keywords: [Proxmox recovery time, RTO drill, isolated VM restore, application validation]
-summary: "Measure restore, boot and application readiness separately using an isolated recovery network."
+tags:
+- proxmox
+- backup
+- disaster-recovery
+- monitoring
+keywords:
+- Proxmox recovery time
+- RTO drill
+- isolated VM restore
+- application validation
+summary: Restore an off-site VM into an isolated network, verify real Gitea repository data, and measure recovery
+  through a successful authenticated workflow.
 cover:
-  image: "/images/posts/proxmox-application-recovery-time/featured.webp"
-  alt: "A stopwatch and a laptop on a warmly lit workbench in front of a server rack."
-  caption: "AI-generated editorial artwork."
+  image: /images/posts/proxmox-application-recovery-time/featured.webp
+  alt: A stopwatch and a laptop on a warmly lit workbench in front of a server rack.
+  caption: AI-generated editorial artwork.
   relative: false
+lastmod: '2026-12-03T10:00:00-04:00'
 ---
 
-The Proxmox restore task can finish while users are still waiting for the service. Boot, configuration changes and application startup add time. Measure through the first valid application response so you can see where the recovery window actually went.
+The restore progress bar ends before recovery does. A guest still has to boot, start its dependencies and serve the right data to a user. This guide turns a Proxmox restore into an application recovery drill using an existing Gitea service, rather than a custom HTTP marker server.
 
-[Part 10](/posts/2026-11-04-gntech-infrastructure-part-10-backup-disaster-recovery/) shows how to recover a guest using only off-site storage. This companion times the next step from a separate client. It uses Proxmox VE 9, a disposable Linux VM, an off-site PBS snapshot, and a second Linux VM to test the service. The timings are for your drill to measure.
+Use Proxmox VE 9, an off-site PBS recovery point, spare restore storage, an unused VM ID, and a separate probe VM. The source is an existing disposable Gitea VM with a PostgreSQL-backed service. The procedure applies to other services if you replace the acceptance transaction with their real read-only workflow. Do not run two copies of a production identity, queue worker or public service on the same network.
 
-## 1. Prepare a fixture with a recognizable response
+**Preparation:** this runbook is not an executed recovery measurement. Record actual elapsed times during the drill; no RTO or data-integrity success is claimed by its publication.
 
-In the disposable source VM, use Python 3 and systemd. Save a copy of the marker on the probe VM through your lab's provisioning workflow before the drill. Copy only that file and record which backup should contain it.
+## Define a user-visible recovery result
+
+Before the backup, create a private test repository with a known commit and a file such as `recovery-proof.txt`. Record the exact commit ID and file checksum on the probe VM. Confirm an independent recovery login can read that repository. Keep its password/token outside the source VM and outside primary SSO if independent access is part of the objective.
+
+The acceptance test is: log in to the recovered Gitea instance, open the correct private repository, and clone/read the recorded commit with the correct file bytes. A login page, TCP connection or generic HTTP 200 cannot prove that repository data survived.
+
+Create an application-consistent recovery point. For this disposable Gitea VM, schedule a brief maintenance window, stop Gitea so no repository/database changes occur, take the planned VM backup with the database in an appropriate consistent state, and resume the source through its service runbook. Confirm that **that exact snapshot** reaches off-site PBS. VM snapshot-mode assumptions and database consistency need their own review; enabling the guest agent alone is not a complete application backup policy.
+
+Record snapshot age separately from recovery duration. The backup's timestamp describes potential data loss; it is not the time needed to get service back.
+
+## Prepare an isolated recovery network
+
+Create a dedicated Linux bridge on the recovery PVE node through its Network view. Give it no physical bridge port, no host IP and no gateway. Apply network changes through your established console/recovery procedure. Verify the bridge is not included in NAT, forwarding, SDN or firewall rules that provide an unintended route.
+
+Connect only the probe and later the restored VM to that bridge. Use example static addresses `192.0.2.20/24` for the probe and `192.0.2.10/24` for the recovered service, with **no default gateway**. Substitute an isolated range appropriate to your lab. The probe must have no second NIC that can reach the live service. Use consoles to administer both systems.
+
+| Boundary | Verify before boot |
+|---|---|
+| Guest network | All restored NICs moved to the isolated bridge or disconnected |
+| Host path | No uplink, routing or accidental NAT from the lab bridge |
+| External jobs | Email, webhooks, mirroring, runners and scheduled side effects cannot escape |
+| Passthrough | No restored physical device or shared writable disk can affect production |
+| Startup | Automatic startup disabled; operator starts the guest only after inspection |
+
+On the probe, map the original Gitea hostname to the isolated guest IP in its local hosts file. Preserve the original application hostname because repository URLs and cookies may depend on it. For HTTPS, use the correct trust chain available independently; do not disable TLS validation to make the test pass. A service requiring a separate reverse-proxy VM or internal DNS must include those dependencies in the isolated recovery design and timing.
+
+## Start the incident clock before retrieving access
+
+Use one observer clock and an incident record. A workstation stopwatch is adequate if you record its manual timing uncertainty. Capture these milestones:
+
+| Milestone | Evidence |
+|---|---|
+| Incident declared | UTC time and monotonic stopwatch start |
+| Recovery access available | Off-site credentials, network and keys retrieved |
+| Exact snapshot selected | PBS group, timestamp and required key generation |
+| Restore complete | PVE task ID, target storage and task result |
+| Guest started | PVE task result and guest console evidence |
+| Application usable | Independent login and verified repository content |
+
+Do not prefetch keys and then describe the result as including key retrieval. State which preparations were outside the timed window.
+
+## Restore without starting the guest
+
+On the recovery PVE node, add the surviving PBS as storage through **Datacenter → Storage → Add → Proxmox Backup Server** if it is not already configured. Use the recovery-side identity, datastore/namespace and independently trusted TLS information. Supply the matching client encryption key through PVE's supported storage-key configuration when required; protect it as recovery material.
+
+In that storage's Backups view, select the **recorded** snapshot and choose Restore. Set a new unused VM ID and recovery storage. Leave **Start after restore** and **Live restore** disabled. Start the restore and record its task ID and completion time.
+
+Inspect Hardware and Options while the VM is stopped: disable Start at boot, review all NICs, bridge assignments, extra disks, shared mounts, passthrough and boot devices. Do not assume the source's network settings are safe on the recovery node. Move the NICs into the planned isolated network before booting.
+
+Start the VM manually. Through its console, configure the isolated static address without a gateway and inspect the service's startup. For a Compose-backed Gitea VM:
 
 ```bash
-sudo install -d -m 0755 /srv/recovery-fixture
-printf 'recovery-fixture %s\n' "$(date -u +%FT%TZ)" |
-  sudo tee /srv/recovery-fixture/marker.txt >/dev/null
-
-sudo tee /etc/systemd/system/recovery-fixture.service >/dev/null <<'UNIT'
-[Unit]
-Description=Disposable recovery fixture
-After=network.target
-
-[Service]
-User=nobody
-ExecStart=/usr/bin/python3 -m http.server 8080 --directory /srv/recovery-fixture
-
-[Install]
-WantedBy=multi-user.target
-UNIT
-sudo systemctl daemon-reload
-sudo systemctl enable --now recovery-fixture.service
-curl --noproxy '*' --fail --max-time 3 http://127.0.0.1:8080/marker.txt
+cd /opt/gitea
+docker compose ps
+docker compose logs --since 10m db gitea
 ```
 
-Use this simple server only in a disposable VM on an isolated network. Confirm that the response matches the saved marker, then back up the guest and sync the exact snapshot to off-site PBS using Part 10. Prepare a recovery bridge with no physical uplink, no host address, and no routing to other networks. Connect only the probe VM and the recovered guest. In the example, the probe uses `192.0.2.20/24` and the guest uses `192.0.2.10/24`, with no default gateway on either VM. Use static addresses and make sure the probe has no second NIC that could reach a production copy.
+Use the actual project directory and service names. If they differ, update the recovery record before the incident, not by guessing in the middle of the drill. Include every dependency fix in the elapsed time.
 
-## 2. Start the clock before retrieving recovery access
+## Verify the actual service and data
 
-Keep this stopwatch running in a separate terminal on the operator's workstation. Run other steps from the PVE interface, guest console and probe terminal. Start the clock at the simulated incident declaration if you want to include access and key retrieval in the result.
+From the isolated probe, open Gitea at the expected hostname and sign in through the independent recovery account. Open the private repository and confirm the recorded commit exists. Clone it over the intended HTTP(S) path, entering credentials through your approved credential helper or prompt rather than putting them into a URL.
 
-```python
-from time import monotonic
-
-stages = ("off-site snapshot accessible", "restore complete", "guest boot started",
-          "first valid application response")
-input("Press Enter to declare the simulated incident: ")
-start = previous = monotonic()
-for stage in stages:
-    input(f"Press Enter when {stage}: ")
-    now = monotonic()
-    print(f"{stage}: +{now - start:.1f}s total, {now - previous:.1f}s stage", flush=True)
-    previous = now
-```
-
-Confirm the recorded off-site snapshot using the recovery credential and matching key if encrypted. Restore to an unused VM ID and recovery storage. Leave **Start after restore** and **Live restore** unchecked. Record task completion, then inspect the restored configuration before starting it. Disable automatic startup, move its NIC to the isolated bridge, and check for extra NICs and passthrough devices. Keep the guest stopped until those checks pass. Confirm the guest's address from its console and include any changes you make after boot in the elapsed time.
-
-## 3. Test the first usable response
-
-Start the restored VM manually and mark that milestone. On the probe VM, run the loop below with the trusted `expected-marker.txt` in the current directory. You can start the probe as soon as the guest starts booting.
+Inside the fresh clone:
 
 ```bash
-set -e
-test -s expected-marker.txt
-body="$(mktemp)"
-trap 'rm -f -- "$body"' EXIT
-
-for attempt in $(seq 1 60); do
-  if status="$(curl --noproxy '*' --silent --max-time 2 \
-      --output "$body" --write-out '%{http_code}' \
-      http://192.0.2.10:8080/marker.txt)" &&
-      [[ "$status" = 200 ]] && cmp -s expected-marker.txt "$body"; then
-    printf 'Valid application response on probe %s\n' "$attempt"
-    exit 0
-  fi
-  sleep 2
-done
-
-printf 'Application readiness timed out\n' >&2
-exit 1
+git rev-parse HEAD
+git show --no-patch --format=fuller HEAD
+sha256sum recovery-proof.txt
 ```
 
-Mark the last stopwatch milestone only after the probe succeeds. A timeout means the drill did not reach application readiness within the probe window. Save the elapsed time and failure stage. Review the guest console, IP and bridge settings, then check `systemctl status recovery-fixture` and its journal. Repeat with an intentionally different expected marker in a separate run to confirm that an HTTP 200 with the wrong data fails.
+Compare against the previously recorded commit/checksum. If the backup intentionally predates the newest commit, verify the expected recovery-point commit instead and record the resulting data-loss boundary. Do not compare only two files restored from the same untrusted source.
 
-## 4. Compare the result with your recovery objective
+Stop the stopwatch only after successful authenticated access and matching data. Record any polling delay or manual reaction time. An empty repository, setup wizard or wrong instance means recovery has not met its acceptance condition even if the web server is healthy.
 
-| Evidence | What to record |
-| --- | --- |
-| Recovery point | Exact off-site PBS snapshot and its age at incident declaration. |
-| Restore | Destination storage, disk size and restore task ID. |
-| Guest startup | Time of manual start and any network or service configuration delays. |
-| Application readiness | First HTTP 200 with the expected body, plus total elapsed time. |
+## Diagnose delays before changing the objective
 
-Keep the snapshot age separate from elapsed recovery time. Manual marks include operator reaction time and the application probe has a polling delay. Record those limits when comparing repeated runs. For a real service, use a small read-only transaction through its intended access path, such as reading a known record over HTTPS. Include dependency startup and the actual access path in any result you compare against the production recovery time objective.
+| Stage stalled | First investigation |
+|---|---|
+| Snapshot access | Local recovery identity, token ACLs, TLS trust, independent network/key retrieval |
+| Restore | PBS verification/task logs, destination capacity, bandwidth and target storage |
+| Guest boot | Disk/controller/boot configuration, console errors and filesystem state |
+| Application startup | Database readiness, data directories, secrets and service logs |
+| User validation | Hostname/TLS, recovery account, repository storage and expected commit |
 
-After recording evidence, shut down the recovered VM. Confirm its lab VM ID before removing it, and remove the isolated bridge only if it was dedicated to this exercise and has no other guests attached.
+Compare total elapsed time with the service's agreed recovery time objective. Keep the stage breakdown: faster storage does not fix a ten-minute delay retrieving an unavailable password vault. This isolated drill omits public DNS cutover and real user routing unless you deliberately include representative equivalents, so do not describe it as a fully measured production cutover.
 
-## References
+After saving redacted evidence, shut down the recovered VM and confirm its **lab VM ID**. Remove it only through the reviewed cleanup process and retain the source backup. Restore the probe's hosts file. Remove the temporary bridge only after confirming no other guests use it. Do not reconnect the recovered copy to production as a cleanup shortcut.
+
+## Official references
 
 - [Proxmox VE backup and restore](https://pve.proxmox.com/pve-docs/chapter-vzdump.html)
 - [Proxmox VE network configuration](https://pve.proxmox.com/pve-docs/pve-network-plain.html)
-- [Python monotonic clock](https://docs.python.org/3/library/time.html#time.monotonic)
-- [Python HTTP server](https://docs.python.org/3/library/http.server.html)
-- [curl command reference](https://curl.se/docs/manpage.html)
+- [Gitea backup consistency and restore](https://docs.gitea.com/administration/backup-and-restore/)
+- [PBS encryption and client restore](https://pbs.proxmox.com/docs/backup-client.html)
