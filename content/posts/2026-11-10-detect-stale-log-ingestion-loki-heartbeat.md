@@ -1,151 +1,219 @@
 ---
-title: "Detect Stalled Log Ingestion With a Loki Heartbeat"
-description: "Send a timestamped event through Grafana Alloy, query its absence in Loki, and verify that the signal clears when delivery resumes."
-date: 2026-11-10T12:00:00-04:00
+title: Monitor a Linux Log Pipeline with Alloy, Loki and a Persistent Heartbeat
+description: Install a systemd heartbeat, collect it through Alloy, and configure Grafana to warn when the expected
+  host stops delivering logs.
+date: 2026-11-10 12:00:00-04:00
 draft: false
 ShowToc: true
-tags: [linux, logging, grafana-alloy, loki, observability]
-keywords: [Loki heartbeat, LogQL absent_over_time, Alloy log timestamp, stale ingestion]
-summary: "Use a periodic file event to check the log path from producer through collection to the Loki query layer."
+tags:
+- linux
+- logging
+- grafana-alloy
+- loki
+- observability
+keywords:
+- Loki heartbeat
+- LogQL absent_over_time
+- Alloy log timestamp
+- stale ingestion
+summary: Install a systemd heartbeat, collect it through Alloy, and configure Grafana to warn when the expected
+  host stops delivering logs.
 cover:
-  image: "/images/posts/loki-log-heartbeat/featured.webp"
-  alt: "Green status light on a small network appliance with blue cables leading toward a server rack."
-  caption: "AI-generated editorial artwork."
+  image: /images/posts/loki-log-heartbeat/featured.webp
+  alt: Green status light on a small network appliance with blue cables leading toward a server rack.
+  caption: AI-generated editorial artwork.
   relative: false
+lastmod: '2026-12-03T10:00:00-04:00'
 ---
 
-A quiet service and a broken log pipeline can look identical in a dashboard. A synthetic heartbeat gives you one event that should arrive on a known schedule, even when the application has nothing to report.
+A quiet application and a broken collector can produce the same empty log view. A heartbeat creates one small event every thirty seconds, giving you an expected signal even when the application has nothing to report. This guide adds a persistent heartbeat to a Linux host and an alert that checks its arrival in Loki.
 
-This lab assumes a Linux test host with Grafana Alloy, Bash, curl, Python 3, and an existing single-tenant Loki test endpoint on loopback port 3100. The Alloy instance uses a separate configuration and state directory. It listens for its own diagnostics only on loopback port 12346. Check that this port is free before starting. Use a test destination you administer. This example uses unauthenticated HTTP on loopback and does not change Loki's listener or authentication settings.
+Use a Debian/Ubuntu host with systemd, Grafana Alloy installed as the `alloy` service, and an existing Loki datasource in Grafana. The [Alloy collection guide](/posts/2026-05-14-grafana-alloy-log-collection/) covers initial collection. You need root on the emitter and permission to create Grafana alert rules/contact points. Use current supported Alloy/Grafana/Loki releases and record `alloy --version` and the server versions with your deployment notes.
 
-| Signal | What it verifies |
-| --- | --- |
-| Heartbeat lines in the source file | The emitter is writing. |
-| Recent heartbeat in Loki | The dedicated file path is working through collection, ingestion, and query. |
-| Alert delivered to the test receiver | The rule and notification route are working. |
+The walkthrough assumes Loki is on the same host at `http://127.0.0.1:3100`. A remote Loki requires your established HTTPS/authentication configuration in `loki.write`; do not expose an unauthenticated Loki listener to make this example work.
 
-For a basic collection setup, see the [Grafana Alloy log collection guide](/posts/2026-05-14-grafana-alloy-log-collection/). The exercise below adds a continuing signal and a deliberate stop-and-resume test.
+**Preparation:** official component and alerting references were reviewed. The complete collector-to-contact-point integration remains to be run on the deployment; query examples below describe expected results.
 
-## 1. Configure a separate collector
+## Define one probe per expected host
 
-In the first terminal, create the lab and record the directory printed by `pwd`. The exact file target avoids collecting unrelated logs. The processing stage uses the timestamp written by the emitter so old queued events keep their original age when delivered.
+The path is **systemd timer → local file → Alloy → Loki → Grafana evaluation → contact point**. Use a stable label such as `host="node-a"`; change the example consistently for each host. Do not use a random label per emitted event. One rule matching several hosts can stay healthy when only one of them is still writing, so begin with one explicitly expected host per rule.
+
+The event carries its producer timestamp. This prevents an old buffered line from looking new solely because it was ingested after an outage. Synchronize the emitter, Loki and Grafana clocks. Monitor the Loki query service and notification route separately: a pipeline heartbeat is only one signal.
+
+## Install the emitter as a service and timer
+
+As root, create a dedicated log location. Confirm the package created the `alloy` group before assigning it:
 
 ```bash
-alloy --version
-curl --fail --silent --show-error http://127.0.0.1:3100/ready
-ss -ltn 'sport = :12346'
+getent group alloy
+install -d -o root -g alloy -m 0750 /var/log/gntech-heartbeat
+touch /var/log/gntech-heartbeat/heartbeat.log
+chown root:alloy /var/log/gntech-heartbeat/heartbeat.log
+chmod 0640 /var/log/gntech-heartbeat/heartbeat.log
 ```
 
-Continue once Loki is ready and the diagnostics port is free.
+Save as `/etc/systemd/system/gntech-log-heartbeat.service`:
+
+```ini
+[Unit]
+Description=Write an expected log-pipeline heartbeat
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c '/usr/bin/date --utc --iso-8601=seconds >> /var/log/gntech-heartbeat/heartbeat.log'
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/log/gntech-heartbeat
+```
+
+Save as `/etc/systemd/system/gntech-log-heartbeat.timer`:
+
+```ini
+[Unit]
+Description=Emit a log heartbeat every thirty seconds
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=30s
+AccuracySec=1s
+Unit=gntech-log-heartbeat.service
+
+[Install]
+WantedBy=timers.target
+```
+
+Apply and inspect:
 
 ```bash
-lab="$(mktemp -d /tmp/gntech-loki-heartbeat.XXXXXX)"
-cd "$lab" || exit 1
-touch heartbeat.jsonl
-pwd
+systemd-analyze verify /etc/systemd/system/gntech-log-heartbeat.service \
+  /etc/systemd/system/gntech-log-heartbeat.timer
+systemctl daemon-reload
+systemctl enable --now gntech-log-heartbeat.timer
+systemctl start gntech-log-heartbeat.service
+systemctl list-timers gntech-log-heartbeat.timer
+tail /var/log/gntech-heartbeat/heartbeat.log
+```
 
-cat > heartbeat.alloy <<ALLOY
-loki.source.file "heartbeat" {
-  targets = [{"__path__" = "$lab/heartbeat.jsonl", "job" = "gntech_heartbeat", "probe" = "file_lab"}]
-  forward_to = [loki.process.heartbeat.receiver]
+Each new line should be an ISO UTC timestamp with an offset. A failed service should be investigated in `journalctl -u gntech-log-heartbeat.service`; it is not evidence that Alloy failed.
+
+## Collect and timestamp the file
+
+Back up `/etc/alloy/config.alloy`, then append these uniquely named components. Preserve the rest of the existing configuration:
+
+```alloy
+loki.source.file "gntech_heartbeat" {
+  targets = [{
+    __path__ = "/var/log/gntech-heartbeat/heartbeat.log",
+    job      = "log-heartbeat",
+    host     = "node-a",
+  }]
+  forward_to = [loki.process.gntech_heartbeat.receiver]
 }
 
-loki.process "heartbeat" {
-  forward_to = [loki.write.lab.receiver]
-
-  stage.json {
-    expressions = {"emitted_at" = "emitted_at"}
+loki.process "gntech_heartbeat" {
+  stage.regex {
+    expression = "^(?P<emitted_at>\\S+)$"
   }
-
   stage.timestamp {
-    source = "emitted_at"
-    format = "RFC3339"
+    source            = "emitted_at"
+    format            = "RFC3339"
     action_on_failure = "skip"
   }
+  forward_to = [loki.write.gntech_heartbeat.receiver]
 }
 
-loki.write "lab" {
+loki.write "gntech_heartbeat" {
   endpoint {
     url = "http://127.0.0.1:3100/loki/api/v1/push"
   }
 }
-ALLOY
-
-alloy validate heartbeat.alloy &&
-alloy run --server.http.listen-addr=127.0.0.1:12346 \
-  --storage.path="$lab/state" heartbeat.alloy
 ```
 
-Use valid UTC timestamps and synchronize clocks on different hosts. With `action_on_failure = "skip"`, Alloy keeps the existing entry timestamp when parsing fails. The lab emitter writes valid timestamps. For a production heartbeat, verify that timestamps parse correctly and reject malformed probes if freshness depends on the producer's clock.
+If an existing authenticated `loki.write` already handles the correct destination, send the processing component to that receiver and omit the duplicate writer. Keep the heartbeat in the actual collector process whose availability you want to monitor.
 
-## 2. Emit and query the heartbeat
+Run `alloy validate /etc/alloy/config.alloy`, then `systemctl restart alloy`. Check `systemctl status alloy` and `journalctl -u alloy --since '-5 minutes'`. Confirm that the service user can read the file and traverse its directory. Timestamp parsing failure leaves the existing entry timestamp here; verify the timestamp of an actual event in Loki rather than assuming parsing worked.
 
-In a second terminal, replace the placeholder with the lab path. The foreground loop writes one event every 30 seconds. Leave it running for the baseline check.
+Add `/etc/logrotate.d/gntech-heartbeat` so the small file does not grow forever:
 
-```bash
-cd /tmp/gntech-loki-heartbeat.REPLACE || exit 1
-while true; do
-  printf '{"event":"GNTECH_LOG_HEARTBEAT","emitted_at":"%s"}\n' \
-    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> heartbeat.jsonl
-  sleep 30
-done
-```
-
-In a third terminal, query the count and the absence signal. Run the queries after Alloy has sent the first line.
-
-```bash
-loki=http://127.0.0.1:3100
-query_loki() {
-  curl --fail --silent --show-error --get "$loki/loki/api/v1/query" \
-    --data-urlencode "query=$1" | python3 -m json.tool
+```text
+/var/log/gntech-heartbeat/heartbeat.log {
+    daily
+    rotate 7
+    missingok
+    notifempty
+    compress
+    delaycompress
+    create 0640 root alloy
 }
-query_loki 'count_over_time({job="gntech_heartbeat",probe="file_lab"} |= "GNTECH_LOG_HEARTBEAT" [3m])'
-query_loki 'absent_over_time({job="gntech_heartbeat",probe="file_lab"} |= "GNTECH_LOG_HEARTBEAT" [3m])'
 ```
 
-A healthy count query has a positive sample. The absence query should return an empty result while a heartbeat is within the window. When none is present, it returns a sample with value `1`. An HTTP or query error is a separate state. It gives no information about whether the stream contains a recent heartbeat.
+Use rename/create rotation and ensure the new file retains those permissions. Test log delivery after your first actual rotation; a working initial file does not establish rotation recovery.
 
-If repeating against the same Loki instance, wait for the previous run's events to age out or choose a new probe label and use it consistently in both queries and the rule. In production, keep labels stable and bounded. Use one rule or an explicit inventory for each expected probe. A single selector that matches several hosts can remain healthy when just one host stops reporting.
+## Verify Loki before configuring the alarm
 
-## 3. Test the missing and recovered states
+In Grafana Explore, select the Loki datasource and query:
 
-Stop only the emitter with Ctrl+C in the second terminal. Leave Alloy and Loki running. Wait until the last event is older than three minutes, then rerun the absence query. Record the returned sample. Restart the emitter with the same loop and check that the count becomes positive and the absence result becomes empty again.
-
-To exercise alert delivery on a Loki installation with its ruler and Alertmanager already configured, load the following as a Loki-managed rule group using your existing provisioning method. It uses a 30-second evaluation interval and requires the absence condition to persist for one minute. Account for the three-minute query window, the pending period, and notification timing before expecting delivery.
-
-```yaml
-groups:
-  - name: gntech-log-heartbeat-lab
-    interval: 30s
-    rules:
-      - alert: LabLogHeartbeatMissing
-        expr: absent_over_time({job="gntech_heartbeat",probe="file_lab"} |= "GNTECH_LOG_HEARTBEAT" [3m])
-        for: 1m
-        labels:
-          severity: warning
-        annotations:
-          summary: "No recent file heartbeat in Loki"
+```logql
+{job="log-heartbeat", host="node-a"}
 ```
 
-Repeat the stop-and-resume test and verify the firing and resolved states at the ruler. If your test receiver is configured to send resolved notifications, verify those too. This is a Loki-managed rule. If you implement the same check with Grafana-managed alerting, explicitly test its handling of the empty healthy result and of query errors.
+Wait for at least two current events. Inspect both label values and event timestamps. Then run an **instant** metric query:
 
-## 4. Interpret the result and clean up
+```logql
+sum(count_over_time({job="log-heartbeat", host="node-a"}[3m]))
+```
 
-| Observation | First check |
-| --- | --- |
-| No line in the source file | Check the emitter and write permissions. |
-| File advances but Loki sees nothing | Check Alloy's target, diagnostics, endpoint responses, and timestamps. |
-| Loki query errors | Check Loki readiness, permissions, and the query independently of the heartbeat. |
-| Rule fires but nothing arrives | Check Alertmanager routing, silences, and receiver delivery. |
+A healthy result has a value greater than zero. The count varies with collection timing; do not hard-code six as a pass condition. No series is a different result from a failed query. A fresh event from the wrong host must not make this host's check healthy.
 
-This test covers the route and parser used by the synthetic file. It cannot establish that every application, label, or tenant is collecting correctly. Place production probes on representative paths, choose a window that allows normal collection and query delay, and monitor the query and notification layers separately.
+## Create the Grafana rule and real contact point
 
-Remove the test rule from its provisioning source, then stop the emitter and Alloy with Ctrl+C. Keep the configuration and query results if needed for review. Loki retains ingested test events according to its configured retention.
+In Grafana Alerting, create or choose a contact point for an inbox/device you control and send its built-in test notification. Confirm receipt. Create a Grafana-managed rule:
+
+| Setting | Value |
+|---|---|
+| Query A | The instant count query above, using the correct Loki datasource |
+| Reduce B | Last value of A |
+| Threshold C | B is below 1 |
+| Evaluation | Every 30 seconds |
+| Pending period | 1 minute |
+| No Data | Alerting |
+| Error | Alerting |
+| Labels | `service=log-pipeline`, `host=node-a`, `severity=warning` |
+| Summary | Expected log heartbeat missing for node-a |
+
+Configure notification routing for these labels to your contact point. If your Grafana version routes `DatasourceNoData` and `DatasourceError` as separate alerts, include and test those routes as well. Enable recovery messages where the integration supports them.
+
+No Data is deliberately an alarm: an empty healthy result must not silently resolve a missing-heartbeat condition. An error is an alarm for observation failure, with a different diagnosis from missing producer events. Keep the test receiver selected until all three states have been observed.
+
+## Test the complete failure and recovery path
+
+Stop **only the emitter timer**, allowing an already-running one-shot service to finish:
+
+```bash
+systemctl stop gntech-log-heartbeat.timer
+systemctl status gntech-log-heartbeat.service
+```
+
+Wait until the last event is outside the three-minute window, plus the pending/evaluation and notification delays. Confirm the count disappears, the rule changes state, and the contact point delivers the warning. Restart with `systemctl start gntech-log-heartbeat.timer` and `systemctl start gntech-log-heartbeat.service`; verify fresh events and the recovery message.
+
+In a separate planned test, stop Alloy while the emitter keeps writing, then restart it. Check that delayed lines retain their producer times and that current events restore health. Do not interrupt a shared production collector just to test the tutorial; use a representative staging host first.
+
+| Observation | Diagnostic |
+|---|---|
+| File stops changing | Timer, service exit status, disk space and write permissions |
+| File advances; Loki remains quiet | Alloy target health, read permissions, timestamp parse and write errors |
+| Query returns an error | Loki availability, tenant/authentication and query validity |
+| Rule alarms; no notification | Notification policy, mute timings and contact-point delivery history |
+
+Record the host, selected versions, last event time, warning arrival and recovery. Repeat after rotation, collector upgrades or destination changes. To retire the probe, remove/disable its alert first, then disable the timer and remove only the named Alloy components after validating the remaining configuration.
 
 ## Official references
 
-- [Alloy file source](https://grafana.com/docs/alloy/latest/reference/components/loki/loki.source.file/)
-- [Alloy log processing and timestamps](https://grafana.com/docs/alloy/latest/reference/components/loki/loki.process/)
-- [Loki HTTP API](https://grafana.com/docs/loki/latest/reference/loki-http-api/)
-- [LogQL metric queries](https://grafana.com/docs/loki/latest/query/metric_queries/)
-- [Loki alerting rules](https://grafana.com/docs/loki/latest/alert/)
+- [Alloy Linux service installation](https://grafana.com/docs/alloy/latest/set-up/install/linux/)
+- [Alloy file collection](https://grafana.com/docs/alloy/latest/reference/components/loki/loki.source.file/)
+- [Alloy parsing and timestamps](https://grafana.com/docs/alloy/latest/reference/components/loki/loki.process/)
+- [Loki metric queries](https://grafana.com/docs/loki/latest/query/metric_queries/)
+- [Create Grafana-managed rules](https://grafana.com/docs/grafana/latest/alerting/alerting-rules/create-grafana-managed-rule/)
+- [No Data and Error behavior](https://grafana.com/docs/grafana/latest/alerting/fundamentals/alert-rule-evaluation/nodata-and-error-states/)
