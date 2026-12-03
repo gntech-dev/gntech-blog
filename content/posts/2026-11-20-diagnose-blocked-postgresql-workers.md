@@ -1,188 +1,168 @@
 ---
-title: "Find the Transaction Blocking a PostgreSQL Worker"
-description: "Use pg_blocking_pids and pg_stat_activity in a disposable three-session lab to identify a blocking transaction and verify recovery."
-date: 2026-11-20T06:00:00-04:00
+title: Find and Resolve PostgreSQL Lock Waits Without Restarting the Server
+description: Use native PostgreSQL activity and blocker queries to identify the owning transaction, choose a controlled
+  intervention, and verify application progress.
+date: 2026-11-20 06:00:00-04:00
 draft: false
 ShowToc: true
-tags: [postgresql, troubleshooting, operations, homelab]
-keywords: [pg_blocking_pids, PostgreSQL blocked worker, idle in transaction, transaction age]
-summary: "Trace a lock wait to its owning session, preserve useful evidence, and confirm progress after rollback."
+tags:
+- postgresql
+- troubleshooting
+- operations
+- homelab
+keywords:
+- pg_blocking_pids
+- PostgreSQL blocked worker
+- idle in transaction
+- transaction age
+summary: Use native PostgreSQL activity and blocker queries to identify the owning transaction, choose a controlled
+  intervention, and verify application progress.
 cover:
-  image: "/images/posts/postgresql-blocker/featured.webp"
-  alt: "A brass magnifying glass and padlock beside glowing blue tiles on a warmly lit homelab desk."
-  caption: "AI-generated conceptual editorial artwork; not a database diagram."
+  image: /images/posts/postgresql-blocker/featured.webp
+  alt: A brass magnifying glass and padlock beside glowing blue tiles on a warmly lit homelab desk.
+  caption: AI-generated conceptual editorial artwork; not a database diagram.
   relative: false
+lastmod: '2026-12-03T10:00:00-04:00'
 ---
 
-A worker can be connected, show an active query, and still make no progress. Before restarting it, ask whether another transaction is holding a lock it needs. PostgreSQL can report that relationship directly.
+A slow database request is not always a slow query. It may be waiting for another transaction to release a lock. Restarting PostgreSQL discards useful evidence and interrupts unrelated applications. Begin by identifying the waiting backend and the transaction blocking it.
 
-This standalone companion to the [GNTECH operations chapter](/posts/2026-11-05-gntech-infrastructure-part-12-security-operations/) uses three sessions: one holds a row change open, one waits to update that row, and one observes both. It diagnoses the owner of a lock wait rather than implementing retries or event ordering.
+This is an operational troubleshooting procedure for an existing PostgreSQL server. Queries target PostgreSQL 17's documented interfaces and also need checking against your deployed version. You need `psql` access to the affected database and permission to inspect other sessions. Read-only diagnosis comes first; cancellation or termination is a separate decision by the application's owner.
 
-Use Linux, Docker Engine with Compose v2, Bash and OpenSSL. The database is PostgreSQL 16. The walkthrough gives expected observations; it was not executed against a live GNTECH deployment or a local PostgreSQL server during preparation.
+**Preparation:** queries were reviewed against PostgreSQL documentation, not executed against your server. The optional reproduction uses only its own disposable table. No session termination or production change has been performed.
 
-## 1. Create the disposable database
+## Establish the observation session
 
-In Terminal C, create a fresh directory and Compose project. Use this directory in all three terminals.
+Connect through your existing secured administration path, using a PostgreSQL service definition or normal password prompt rather than a password in a command-line URL. On a native host, an administrator may use `sudo -u postgres psql -d appdb`; for a container use its appropriate exec/role configuration.
 
-```bash
-mkdir blocker-lab
-cd blocker-lab
-(umask 077 && printf 'LAB_PASSWORD=%s\n' "$(openssl rand -hex 24)" > .env)
-cat > compose.yaml <<'YAML'
-services:
-  db:
-    image: postgres:16
-    environment:
-      POSTGRES_DB: lab
-      POSTGRES_USER: lab
-      POSTGRES_PASSWORD: "${LAB_PASSWORD:?Generate a lab password}"
-YAML
-docker compose -p blocker-lab up -d
+Run:
+
+```sql
+SELECT version();
+SELECT current_database(), current_user, pg_backend_pid();
+SHOW statement_timeout;
+SHOW lock_timeout;
 ```
 
-The service has no published database port. Repeat the readiness check until it succeeds, then define this helper in Terminal C's Bash shell and load the fixture once.
+For a dedicated observer, an administrator can grant `pg_read_all_stats` to an existing monitoring login. This exposes activity information that can include sensitive query text; keep access narrow. It does not grant authority to terminate arbitrary sessions. Use an autocommit observer session so a long monitoring transaction does not hold a stale view.
 
-```bash
-docker compose -p blocker-lab exec -T db pg_isready -h 127.0.0.1
-lab_sql() {
-  docker compose -p blocker-lab exec -T -e PGAPPNAME=blocker-observer db \
-    psql -XqAt -U lab -d lab -v ON_ERROR_STOP=1 "$@"
-}
-lab_sql <<'SQL'
-CREATE TABLE work_item (id integer PRIMARY KEY, value integer NOT NULL);
-INSERT INTO work_item VALUES (1, 0);
-SQL
+In psql, enable timing and expanded display when useful:
+
+```text
+\timing on
+\x auto
 ```
 
-The image's bootstrap `lab` user is a superuser for this disposable fixture. Do not copy that privilege model into an application. A production observer needs appropriate visibility into other sessions; `pg_read_all_stats` exposes statistics that would otherwise be restricted. It can reveal sensitive query text, so grant it only to an approved monitoring identity and protect captured output.
+## Identify actual lock waits
 
-## 2. Hold a transaction open in Terminal A
-
-Open the holder session:
-
-```bash
-docker compose -p blocker-lab exec -e PGAPPNAME=blocker-holder db \
-  psql -X -U lab -d lab -v ON_ERROR_STOP=1
+```sql
+SELECT pid, usename, application_name, client_addr,
+       state, wait_event_type, wait_event,
+       now() - xact_start AS transaction_age,
+       now() - query_start AS query_age,
+       pg_blocking_pids(pid) AS blocker_pids,
+       left(query, 240) AS query_excerpt
+FROM pg_stat_activity
+WHERE datname = current_database()
+  AND backend_type = 'client backend'
+  AND pid <> pg_backend_pid()
+  AND (wait_event_type = 'Lock' OR cardinality(pg_blocking_pids(pid)) > 0)
+ORDER BY xact_start NULLS LAST;
 ```
 
-At the SQL prompt run:
+A nonempty blocker list gives you a concrete starting point. `active` can mean a statement is still running while waiting; it is not proof that the CPU is doing useful work. An empty result means this query did not observe a lock wait at that moment. The delay might instead involve I/O, CPU, connection limits, application code or a wait that already ended.
+
+Do not paste raw query text into a public issue. It may contain customer data or tokens. Record a redacted excerpt, backend identity and timestamps.
+
+## Join waiters to their blockers
+
+```sql
+SELECT waiting.pid AS waiting_pid,
+       waiting.application_name AS waiting_app,
+       now() - waiting.query_start AS waiting_for,
+       blocker.pid AS blocker_pid,
+       blocker.usename AS blocker_user,
+       blocker.application_name AS blocker_app,
+       blocker.state AS blocker_state,
+       now() - blocker.xact_start AS blocker_transaction_age,
+       left(blocker.query, 240) AS blocker_query_excerpt
+FROM pg_stat_activity AS waiting
+CROSS JOIN LATERAL unnest(pg_blocking_pids(waiting.pid)) AS b(pid)
+LEFT JOIN pg_stat_activity AS blocker ON blocker.pid = b.pid
+WHERE waiting.datname = current_database()
+ORDER BY waiting.query_start;
+```
+
+The left join preserves a wait relation even if a backend ends between observations. A blocker may itself be blocked; follow the chain rather than acting on the first row. Parallel workers or prepared transactions can require additional investigation; a missing matching backend row is not permission to guess a PID.
+
+An `idle in transaction` blocker is especially useful evidence: its client has stopped issuing SQL while the transaction can still hold locks. The displayed query may be its last statement, not an instruction currently executing. Find the application owner and the logical request before choosing an action.
+
+## Choose the smallest appropriate intervention
+
+| Situation | Preferred response |
+|---|---|
+| Expected short transaction | Observe within the service's latency budget; avoid interrupting correct work |
+| Forgotten interactive transaction | Ask its operator to commit or roll back intentionally |
+| Broken application transaction | Have the owner close/roll back that transaction and fix its lifecycle |
+| Excessively long statement | Consider cancellation with owner approval and observe the resulting transaction state |
+| Unresponsive blocking session | Consider terminating that specific connection only after assessing rollback and retry impact |
+
+Cancellation requests the current statement to stop. It does not close an idle transaction or guarantee all locks are released. Termination disconnects the session and causes its uncommitted work to roll back, but the application may reconnect and repeat the same problem. Neither should be issued automatically by an age-only query.
+
+If the owner approves an intervention, recheck PID, user, application, backend start time and blocker relationship immediately beforehand. PostgreSQL reuses PIDs over time. Execute one consciously selected action through your privileged administrator session:
+
+```sql
+-- Replace 12345 only after rechecking the intended session.
+SELECT pg_cancel_backend(12345);
+```
+
+If cancellation is inappropriate or insufficient and the owner authorizes disconnecting that session, `pg_terminate_backend(12345)` is the stronger alternative. Record the choice and impact. A true return value indicates the signal request, not proof that the business workflow completed correctly.
+
+## Verify application progress, not merely an empty blocker report
+
+Repeat the relationship query, check that the waiting request completed or returned its actual error, and perform the application's read-only acceptance operation. A timeout can end the wait by failing the request, leaving no blockers but no successful business result.
+
+Check the application logs for `55P03` lock errors, `40P01` deadlock detection and timeouts. A lock wait behind a long transaction is different from a deadlock cycle. PostgreSQL breaks a detected deadlock by aborting one transaction; the application must roll back and, where appropriate, retry the complete logical transaction. Do not blindly replay only the last SQL statement or assume every error is retryable.
+
+Preserve a short incident record: waiting/blocker identities, transaction age, SQLSTATE, owner decision, exact action, final request outcome and preventive change. Keep detailed sensitive SQL in restricted incident storage.
+
+## Optional: reproduce the diagnosis on a disposable database
+
+Use a lab database you own, not a shared application schema. Create a small table:
+
+```sql
+CREATE TABLE lock_wait_demo (id integer PRIMARY KEY, value integer NOT NULL);
+INSERT INTO lock_wait_demo VALUES (1, 0);
+```
+
+In terminal A, leave this transaction open:
 
 ```sql
 BEGIN;
-SET LOCAL idle_in_transaction_session_timeout = '10min';
-SELECT pg_backend_pid() AS holder_pid;
-UPDATE work_item SET value = value + 1 WHERE id = 1;
+UPDATE lock_wait_demo SET value = value + 1 WHERE id = 1;
 ```
 
-Record the PID. Leave this session open without committing. Its update has completed, but the transaction still owns the row lock. The ten-minute idle timeout limits an abandoned lab session; if it expires, start again with a fresh fixture.
-
-## 3. Start the waiting worker in Terminal B
-
-Open a second interactive session:
-
-```bash
-docker compose -p blocker-lab exec -e PGAPPNAME=blocker-waiter db \
-  psql -X -U lab -d lab -v ON_ERROR_STOP=1
-```
-
-Run this SQL. The last statement should wait rather than return an update count.
+In terminal B:
 
 ```sql
-SET statement_timeout = '5min';
-SET lock_timeout = '0';
-SELECT pg_backend_pid() AS waiter_pid;
-UPDATE work_item SET value = value + 10 WHERE id = 1;
+SET lock_timeout = '60s';
+UPDATE lock_wait_demo SET value = value + 10 WHERE id = 1;
 ```
 
-This session uses psql's default autocommit: the update will commit when it finishes. Disabling the lock timeout here is deliberate so the observer has time to inspect the wait. The five-minute statement timeout still bounds the lab query. Production workers need timeout values chosen for their workload.
+In a third observer session, run the blocker queries. Require B's PID to identify A as its blocker. Within the sixty-second window, run `ROLLBACK;` in A. B should then complete with `UPDATE 1`. Query the table and require value 10: A's uncommitted increment was undone and B's update committed.
 
-## 4. Capture the blocking relationship in Terminal C
+If B timed out first, record that error and rerun the lab; the expected value is no longer the same acceptance path. After both sessions are out of transactions, remove only the disposable `lock_wait_demo` table. This reproduction needs no custom queue, worker or retry framework.
 
-Save the following query as `blockers.sql`. It returns one row per reported waiter/blocker pair for this lab. The left join retains a reported blocker PID even if its activity row has disappeared by the time the observer reads it.
+## Prevent recurrence at the application boundary
 
-```sql
-SELECT clock_timestamp() AS observed_at,
-       w.pid AS waiter_pid,
-       w.application_name AS waiter_app,
-       w.state AS waiter_state,
-       w.wait_event_type,
-       w.wait_event,
-       clock_timestamp() - w.query_start AS waiter_query_age,
-       p.blocker_pid,
-       b.application_name AS blocker_app,
-       b.state AS blocker_state,
-       clock_timestamp() - b.xact_start AS blocker_transaction_age,
-       left(b.query, 160) AS blocker_last_query
-FROM pg_stat_activity AS w
-CROSS JOIN LATERAL unnest(pg_blocking_pids(w.pid)) AS p(blocker_pid)
-LEFT JOIN pg_stat_activity AS b ON b.pid = p.blocker_pid
-WHERE w.datname = current_database()
-  AND w.application_name = 'blocker-waiter'
-ORDER BY w.pid, p.blocker_pid;
-```
+Keep transactions short, avoid waiting for external HTTP calls inside them, and use consistent lock ordering. Choose statement, lock and idle-transaction timeouts deliberately for the workload; they control different boundaries and may turn a wait into a user-visible error. Roll out such settings through normal application testing rather than applying a global timeout during an incident.
 
-Run it once from the observer shell and preserve the output:
+For recurring problems, correlate `application_name`, request IDs in application logs and transaction lifetimes. Fix the transaction owner or connection-pool lifecycle before increasing retry budgets or database resources.
 
-```bash
-lab_sql -P fieldsep='|' -f - < blockers.sql > blocking-before.txt
-cat blocking-before.txt
-```
+## Official references
 
-Expect the waiter PID recorded in Terminal B to point to the holder PID from Terminal A. Do not hard-code sample PID numbers: they change with each connection.
-
-| Field | Expected meaning in this fixture |
-| --- | --- |
-| `waiter_state = active` | The update is still executing, even though it is waiting. |
-| `wait_event_type = Lock` | The worker is waiting in PostgreSQL's heavyweight lock manager. |
-| `wait_event` | Often `transactionid` for this row-update conflict; do not require the text `tuple`. |
-| `blocker_state = idle in transaction` | The holder finished its statement and is waiting for its client to end the transaction. |
-| `blocker_transaction_age` | Time since the holder's transaction started, not the duration of this particular lock wait. |
-| `blocker_last_query` | The holder's last statement, which is not necessarily the statement that acquired every lock it owns. |
-
-Likewise, `waiter_query_age` includes any execution before the wait. It is useful context, not an exact lock-wait timer. Rerun the query after a short interval to see whether the relationship persists. Each helper call creates a fresh observer session; a long-lived observer transaction can otherwise retain a statistics snapshot.
-
-`pg_blocking_pids` accounts for conflicting holders and sessions ahead in a lock wait queue. It is preferable to guessing conflict relationships from a self-join of `pg_locks`. In larger systems, inspect each reported blocker in turn: this query shows immediate relationships, not a recursively resolved root cause. Parallel-query mappings can produce duplicate PIDs. A PID of zero can represent a prepared transaction, which has no ordinary live session row; investigate prepared transactions separately.
-
-## 5. Release the owner, then verify progress
-
-For this fixture, the holder's change is intentionally disposable. In **Terminal A**, end its transaction:
-
-```sql
-ROLLBACK;
-```
-
-Terminal B's update should now finish and commit. Confirm its prompt has returned without an error. In Terminal C, verify both the data and the disappearance of the wait:
-
-```bash
-(
-  set -euo pipefail
-  [[ "$(lab_sql -c 'SELECT value FROM work_item WHERE id=1')" == 10 ]]
-  lab_sql -f - < blockers.sql > blocking-after.txt
-  [[ ! -s blocking-after.txt ]]
-  printf 'Holder rolled back; waiter committed; blocking relationship cleared\n'
-)
-```
-
-A value of 10 matters: the holder's uncommitted increment was undone, while the waiting worker's increment committed. If Terminal B timed out first, this assertion should fail. Preserve the error, confirm the holder transaction ended, and repeat the fixture rather than treating an empty blocking report as proof of successful work.
-
-On a real incident, obtain the owning application's decision to commit or roll back and record the business impact. An old transaction is evidence to investigate, not an automatic instruction to terminate a backend. Canceling an idle holder's query does not end its transaction or release its transaction locks. Session termination has broader consequences and requires a separate, deliberate recovery decision. Recheck PID identity and transaction details before any such intervention; PIDs are not permanent identities.
-
-## 6. Keep an incident record and clean up
-
-Record the observation time, waiter and blocker PIDs, application names, wait type, transaction age, owner, chosen action and the application's recovery check. Keep SQL text out of broadly shared incident notes if it contains private values. Avoid rapid cluster-wide polling: `pg_blocking_pids` briefly accesses lock-manager shared state, and collecting more often is not free.
-
-Exit both interactive sessions with `\q`, then remove only this disposable project:
-
-```bash
-docker compose -p blocker-lab down --volumes
-```
-
-## References
-
-Official PostgreSQL 16 documentation reviewed November 20, 2026:
-
-- [System information functions: pg_blocking_pids](https://www.postgresql.org/docs/16/functions-info.html)
-- [Session activity, transaction timestamps and statistics snapshots](https://www.postgresql.org/docs/16/monitoring-stats.html)
-- [Lock inspection and limitations of pg_locks self-joins](https://www.postgresql.org/docs/16/view-pg-locks.html)
-- [Predefined monitoring roles](https://www.postgresql.org/docs/16/predefined-roles.html)
-- [Server signaling functions](https://www.postgresql.org/docs/16/functions-admin.html#FUNCTIONS-ADMIN-SIGNAL)
+- [Activity views and visibility](https://www.postgresql.org/docs/17/monitoring-stats.html)
+- [Blocking and backend-control functions](https://www.postgresql.org/docs/17/functions-admin.html)
+- [Locks and deadlock behavior](https://www.postgresql.org/docs/17/explicit-locking.html)
+- [Predefined observer roles](https://www.postgresql.org/docs/17/predefined-roles.html)
+- [Statement, lock and idle transaction timeouts](https://www.postgresql.org/docs/17/runtime-config-client.html)
