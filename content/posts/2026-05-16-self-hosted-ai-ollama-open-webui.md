@@ -1,500 +1,343 @@
 ---
-title: "Self-Hosted AI — Deploy Ollama and Open WebUI in Your Homelab"
-description: "Run local LLMs with Ollama and Open WebUI on your own hardware. Full Docker Compose setup, GPU passthrough, model management, and practical AI for the privacy-conscious homelab."
+title: "Private Local AI — Deploy Ollama and Open WebUI with Docker Compose"
+description: "Deploy a private local AI chat service with Ollama and Open WebUI, bootstrap its administrator over SSH, add optional NVIDIA acceleration, and rehearse data recovery."
 date: 2026-05-16T12:00:00-04:00
-tags:
-  - docker
-  - homelab
-  - linux
-  - security
-  - automation
-keywords:
-  - Ollama homelab setup
-  - Open WebUI Docker Compose
-  - self-hosted LLM inference
-  - local AI privacy homelab
-  - Ollama GPU passthrough Docker
-  - self-hosted AI model management
-  - Ollama Docker deployment
-summary: "Deploy Ollama and Open WebUI on your homelab hardware for private, self-hosted AI inference. Covers Docker Compose setup, GPU acceleration, model management, remote access, and production hardening tips."
+lastmod: 2026-12-03T18:00:00-04:00
+draft: false
+tags: [docker, homelab, linux, local-ai, security]
+keywords: [Ollama Docker Compose, private Open WebUI, local AI backup restore, NVIDIA Ollama]
+summary: "A CPU-first local chat deployment with a private Ollama API, SSH access, versioned images, optional NVIDIA acceleration, and a stopped-data backup and recovery workflow."
+cover:
+  image: "/images/posts/local-ai/cover.webp"
+  alt: "Editorial illustration of a compact inference server and laptop beneath a glowing neural lattice enclosed in a transparent sphere."
+  caption: "AI-generated editorial artwork, not a deployment screenshot or technical diagram."
+  relative: false
 ---
 
-Running large language models locally in your homelab isn't just a
-novelty anymore — it's becoming a practical alternative to API-dependent
-workflows. You get full data privacy, no rate limits, no API costs, and
-complete control over which models run and when.
+A local model is useful for explaining a sanitized configuration, drafting a shell command, or summarizing an incident note without sending that prompt to a cloud inference provider. The service still needs ordinary infrastructure care: controlled access, persistent state, predictable updates, and a backup you can restore.
 
-Ollama handles model inference with a simple API, and Open WebUI gives
-you a ChatGPT-like interface with RAG, document uploads, and multi-model
-support. Together, they form the backbone of a self-hosted AI stack that
-runs entirely on your hardware.
+This guide deploys Ollama for inference and Open WebUI for authenticated browser chat. Start on CPU, verify a real conversation, and add an NVIDIA GPU only after the basic path works. Access stays inside an SSH tunnel; neither a public hostname nor a router port forward is required.
 
-This guide walks through deploying Ollama and Open WebUI with Docker
-Compose on a Proxmox VM or bare-metal Linux host, with GPU acceleration,
-model management, backup strategies, and remote access via Cloudflare
-Tunnel or Tailscale.
+## Scope and evidence
 
----
+The target is a **fresh Ubuntu 24.04 LTS x86-64 server or VM**, rootful Docker Engine **28 or newer**, and the Compose v2 plugin. Use a maintained patch release of Docker: older engines have a documented localhost-publishing limitation. Docker Desktop, rootless Docker, AMD/Intel acceleration, and Proxmox PCIe passthrough are separate configurations. If using a VM, its operating system must already see any optional GPU.
 
-## Why Self-Host AI in the Homelab?
+On December 3, 2026, upstream release metadata identified **Ollama 0.40.19** and **Open WebUI 0.13.5** as the latest stable releases. Their configuration source and official documentation were reviewed for this revision. The small `llama3.2:3b` model is an intentionally established smoke-test model, not a claim that it is the best current coding model.
 
-Three reasons make local inference compelling for the homelab in 2026:
+**Validation boundary:** publishing and source checks do not run this deployment. First-account creation, model inference on the selected hardware, NVIDIA coexistence, restart persistence, and application recovery still require the acceptance steps below. No throughput, hardware isolation, or end-to-end lab success is claimed.
 
-**Privacy** — Your prompts, files, and conversation history never leave
-your network. No data is shipped to third-party API endpoints. For
-services handling sensitive queries or document analysis, this is the
-only option.
+## The private connection path
 
-**Cost** — A mid-range consumer GPU (used RTX 3090 24GB at around
-$700-900) runs most open models at usable speeds. Compare that to
-continuous API bills for a power user running AI daily. The GPU pays
-for itself in months if you'd otherwise rely on paid tiers.
+![An SSH tunnel carries browser traffic to a loopback WebUI port; WebUI reaches Ollama on a Docker bridge, and each service has a separate persistent data directory.](/images/posts/local-ai/architecture.svg)
 
-**Latency and reliability** — No API downtime. No rate limiting. No
-sudden deprecation of the model you depend on. Local inference has
-predictable latency — around 30-50 tokens/second on a 24GB card for
-7B-13B parameter models.
+| Component | Reachability and state |
+|---|---|
+| Open WebUI | Host `127.0.0.1:3000` forwards to container port 8080. Its database, chats, and uploads persist under `data/webui`. |
+| Ollama | Port 11434 is available to WebUI on the project bridge, with **no published host port**. Model files persist under `data/ollama`. |
+| Administrator | SSH authentication protects the tunnel; WebUI login protects the application. |
 
-The trade-off is hardware cost and the 1-3 hour setup time. After that,
-it's self-sustaining.
+Ollama's local API is not an authenticated multi-user gateway. Containers on the same bridge and privileged host administrators can reach it; this design does not isolate mutually untrusted workloads. The bridge allows outbound downloads. Disabling cloud inference does not make the host air-gapped: image/model downloads, optional integrations, and administrator changes can still use the network.
 
----
+## Prepare a fresh project
 
-## Docker Compose — Ollama and Open WebUI
+Install [Docker Engine and the Compose plugin](https://docs.docker.com/engine/install/ubuntu/) first. Have SSH access, Bash, `curl`, Python 3, OpenSSL, and space for container images, a roughly 2 GB model download, and a second copy of all data for recovery. A practical starting allocation is 4 vCPU, 16 GiB RAM and 40 GiB free disk; these are planning allowances, not measured minimums. Longer context and larger models need more memory.
 
-The cleanest deployment uses two containers on the same Docker network.
-Ollama exposes its API on port 11434, and Open WebUI connects to it
-internally.
+Run the server commands in a **root Bash shell**, targeting the intended local Docker daemon. Docker administration is effectively host administration.
+
+```bash
+docker context show
+docker version
+docker compose version
+install -d -m 0700 /opt/gntech/local-ai
+cd /opt/gntech/local-ai
+umask 077
+install -d -m 0700 data/ollama data/webui
+```
+
+This is a new deployment, not a migration over an existing named-volume installation. Preserve any existing WebUI database and secret before changing its mounts.
+
+Create `.env` **once**. Do not rerun this block over an established secret:
+
+```bash
+test ! -e .env || { echo 'Existing .env: stop and inspect it'; exit 1; }
+{
+  printf 'OLLAMA_IMAGE=ollama/ollama:0.40.19\n'
+  printf 'WEBUI_IMAGE=ghcr.io/open-webui/open-webui:v0.13.5\n'
+  printf 'WEBUI_PORT=3000\n'
+  printf 'WEBUI_SECRET_KEY=%s\n' "$(openssl rand -hex 32)"
+} > .env
+chmod 0600 .env
+```
+
+Keep `.env` out of Git and support logs. Its key is stable application state; back it up with the database. Environment variables remain visible to Docker administrators. File permissions do not hide them from root or from someone who controls the daemon.
+
+Save this as `compose.yaml`:
 
 ```yaml
-version: "3.8"
-
 services:
   ollama:
-    image: ollama/ollama:latest
-    container_name: ollama
+    image: ${OLLAMA_IMAGE:?Set OLLAMA_IMAGE in .env}
     restart: unless-stopped
-    volumes:
-      - ollama-data:/root/.ollama
-    ports:
-      - "11434:11434"
     environment:
-      - OLLAMA_KEEP_ALIVE=5m
-      - OLLAMA_NUM_PARALLEL=1
-      - OLLAMA_MAX_LOADED_MODELS=1
+      OLLAMA_HOST: "0.0.0.0:11434"
+      OLLAMA_NO_CLOUD: "1"
+      OLLAMA_CONTEXT_LENGTH: "4096"
+      OLLAMA_NUM_PARALLEL: "1"
+      OLLAMA_KEEP_ALIVE: "30s"
+    volumes:
+      - ./data/ollama:/root/.ollama
+    cpus: 4.0
+    mem_limit: 8g
+    logging:
+      driver: local
+
+  open-webui:
+    image: ${WEBUI_IMAGE:?Set WEBUI_IMAGE in .env}
+    restart: unless-stopped
+    depends_on:
+      - ollama
+    ports:
+      - "127.0.0.1:${WEBUI_PORT:-3000}:8080"
+    environment:
+      OLLAMA_BASE_URL: "http://ollama:11434"
+      ENABLE_OPENAI_API: "false"
+      WEBUI_AUTH: "true"
+      ENABLE_SIGNUP: "false"
+      WEBUI_SECRET_KEY: ${WEBUI_SECRET_KEY:?Set a persistent secret in .env}
+    volumes:
+      - ./data/webui:/app/backend/data
+    cpus: 2.0
+    mem_limit: 4g
+    logging:
+      driver: local
+```
+
+`OLLAMA_HOST` binds **inside the container**, so WebUI can reach it; it does not publish a host port. Keep that distinction when troubleshooting. The small context and one parallel request limit initial demand, and the short keep-alive releases idle model memory sooner. Clients can request other context sizes, so these are defaults rather than a resource security policy.
+
+The CPU/RAM limits protect host capacity but are not GPU quotas. There is no GPU memory reservation for Plex or another workload. Use a dedicated inference host if their service guarantees matter.
+
+The official [WebUI environment reference](https://docs.openwebui.com/reference/env-configuration/) distinguishes settings saved in the database from ordinary environment variables. Leave persistent configuration enabled here. Later, inspect the admin settings as well as `.env`; changing an environment default may not override a saved setting. Do not turn off all persistent configuration merely to fix one connection.
+
+## Pull, pin, and start
+
+First validate interpolation without printing the secret, then pull the selected release tags:
+
+```bash
+docker compose config --quiet
+docker compose pull
+```
+
+For an immutable deployment record, replace the tags in `.env` with the digests of the images just pulled. This resolves registry content; it is not publisher-signature verification:
+
+```bash
+(
+set -e
+ollama_ref=$(docker image inspect ollama/ollama:0.40.19 --format '{{index .RepoDigests 0}}')
+webui_ref=$(docker image inspect ghcr.io/open-webui/open-webui:v0.13.5 --format '{{index .RepoDigests 0}}')
+[[ "$ollama_ref" == ollama/ollama@sha256:* ]]
+[[ "$webui_ref" == ghcr.io/open-webui/open-webui@sha256:* ]]
+sed -i "s|^OLLAMA_IMAGE=.*|OLLAMA_IMAGE=$ollama_ref|; s|^WEBUI_IMAGE=.*|WEBUI_IMAGE=$webui_ref|" .env
+)
+docker compose config --quiet
+docker compose up -d
+docker compose ps
+docker compose logs --tail=80 ollama open-webui
+```
+
+Run the blocks in order and stop if a command fails. `depends_on` orders startup but does not certify Ollama readiness. Initial WebUI startup can take time; a running container alone is not acceptance. Retry these probes after checking logs:
+
+```bash
+curl --fail --silent --show-error http://127.0.0.1:3000/health
+docker compose exec ollama ollama list
+docker compose port open-webui 8080
+docker compose port ollama 11434
+```
+
+The WebUI mapping must report `127.0.0.1:3000`. Ollama must have **no host mapping**; the final command may exit nonzero because no port is published. Inspect `docker compose ps` too. From another LAN machine, `http://SERVER_LAN_IP:3000` must be unreachable. If it responds, investigate other containers, proxies, and Docker publishing rules before entering credentials. A UFW deny rule is not a substitute for checking Docker's actual port bindings.
+
+## Bootstrap the administrator and complete a chat
+
+On your workstation, replace the example SSH destination with your real account and host:
+
+```bash
+ssh -N -o ExitOnForwardFailure=yes \
+  -L 3000:127.0.0.1:3000 ops@ai-server.example.net
+```
+
+Open `http://127.0.0.1:3000` on that workstation while SSH stays connected. In the selected WebUI release, the first account becomes administrator even with `ENABLE_SIGNUP=false`; subsequent self-registration is refused. That behavior is confirmed in the [versioned signup handler](https://github.com/open-webui/open-webui/blob/v0.13.5/backend/open_webui/routers/auths.py). Create your admin account through this private path before considering broader access. Use a unique password and store it in your password manager.
+
+Back on the server, download and identify the local model:
+
+```bash
+cd /opt/gntech/local-ai
+docker compose exec ollama ollama pull llama3.2:3b
+docker compose exec ollama ollama list
+docker compose exec ollama ollama show llama3.2:3b
+```
+
+Review the model's [license and metadata](https://ollama.com/library/llama3.2:3b). Record its model ID from `ollama list`; a model tag can change independently of the container image.
+
+Test generation **from the WebUI container to Ollama**, without exposing the API to the host:
+
+```bash
+docker compose exec -T open-webui python - <<'PYTEST'
+import json
+from urllib.request import Request, urlopen
+payload = {
+    "model": "llama3.2:3b",
+    "prompt": "Explain what a Linux bridge does in two sentences.",
+    "stream": False,
+    "options": {"num_ctx": 4096, "num_predict": 128},
+}
+request = Request("http://ollama:11434/api/generate",
+                  data=json.dumps(payload).encode(),
+                  headers={"Content-Type": "application/json"})
+with urlopen(request, timeout=300) as response:
+    result = json.load(response)
+assert result.get("done") and result.get("response", "").strip(), result
+print(result["response"])
+PYTEST
+```
+
+This checks bridge DNS, backend reachability, and a completed inference request. It does **not** verify WebUI authentication or its model configuration. In the browser, refresh the model picker, select `llama3.2:3b`, and ask the same question. Confirm that the response completes and the conversation appears in history. If the picker is empty, inspect the admin connection settings for `http://ollama:11434`; `localhost` there would refer to WebUI's own container.
+
+Sign out and confirm that a private browser window requires login. Try the registration route and confirm it cannot create a second account. Then recreate the containers and repeat login, model selection, and opening the saved chat:
+
+```bash
+docker compose up -d --force-recreate
+```
+
+This tests container recreation against persistent mounts. After a planned host reboot, repeat these checks to verify Docker startup and the restart policy as well. An intentionally stopped container under `unless-stopped` stays stopped until started again.
+
+## Optional: enable one NVIDIA GPU
+
+Skip this section for CPU use. The host must already have a supported NVIDIA driver and a working `nvidia-smi`. Follow [NVIDIA's installation guide](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) to install Container Toolkit **1.20.2** and its matching packages. Check the selected GPU against [Ollama's hardware support](https://docs.ollama.com/gpu); VRAM alone does not establish compatibility.
+
+Configuring the runtime changes Docker's daemon configuration and requires a daemon restart. Schedule that restart around other containers, and preserve `/etc/docker/daemon.json` if it already exists:
+
+```bash
+nvidia-smi
+nvidia-ctk --version
+if [ -f /etc/docker/daemon.json ]; then
+  cp -a /etc/docker/daemon.json /etc/docker/daemon.json.before-local-ai
+fi
+nvidia-ctk runtime configure --runtime=docker
+systemctl restart docker
+```
+
+Save `compose.gpu.yaml` in the project directory. This grants Ollama one GPU using [Compose's native device reservation](https://docs.docker.com/compose/how-tos/gpu-support/):
+
+```yaml
+services:
+  ollama:
     deploy:
       resources:
         reservations:
           devices:
             - driver: nvidia
-              count: all
+              count: 1
               capabilities: [gpu]
-    networks:
-      - ai-net
-
-  open-webui:
-    image: ghcr.io/open-webui/open-webui:main
-    container_name: open-webui
-    restart: unless-stopped
-    depends_on:
-      - ollama
-    ports:
-      - "3000:8080"
-    volumes:
-      - open-webui-data:/app/backend/data
-    environment:
-      - OLLAMA_BASE_URL=http://ollama:11434
-      - WEBUI_SECRET_KEY=your-secure-generated-key-here
-      - WEBUI_NAME=GnTech AI
-      - ENABLE_SIGNUP=false
-    networks:
-      - ai-net
-
-volumes:
-  ollama-data:
-  open-webui-data:
-
-networks:
-  ai-net:
-    driver: bridge
 ```
 
-**Key configuration notes:**
-
-- `OLLAMA_KEEP_ALIVE=5m` — keeps the model loaded in GPU memory for 5
-  minutes after the last request. Set higher (30m) for frequent use or
-  lower (30s) to free VRAM faster.
-- `OLLAMA_NUM_PARALLEL=1` — processes one request at a time. Increase
-  to 2-4 on high-VRAM cards if you expect concurrent users.
-- `OLLAMA_MAX_LOADED_MODELS=1` — keeps only one model in GPU memory.
-  Increase if you switch models frequently and have VRAM to spare.
-- `WEBUI_SECRET_KEY` — generate a random key with `openssl rand -base64
-  42`. This secures session tokens.
-- `ENABLE_SIGNUP=false` — disable public signup after creating your
-  admin account. You enable it temporarily, create your user, then
-  disable it.
-
-Deploy with:
+On a multi-GPU host, replace `count: 1` with `device_ids: ["YOUR_GPU_UUID"]` from `nvidia-smi -L`; do not set both. Persist the override selection in `.env` so later backups, restarts, and updates use the same Compose files:
 
 ```bash
-docker compose -f docker-compose.yml up -d
+cd /opt/gntech/local-ai
+# Add once; edit an existing COMPOSE_FILE entry instead of duplicating it.
+printf 'COMPOSE_FILE=compose.yaml:compose.gpu.yaml\n' >> .env
+docker compose config --quiet
+docker compose up -d ollama
+docker compose exec ollama ollama run llama3.2:3b 'Explain a VLAN in two sentences.'
+docker compose exec ollama ollama ps
+nvidia-smi
 ```
 
----
+Inspect `ollama ps` promptly, before the 30-second idle unload. Its processor column distinguishes CPU, GPU, and mixed placement. Repeat browser chat; seeing a GPU in `nvidia-smi` alone does not prove that inference used it. Larger context consumes additional memory and may force mixed execution or fail. Measure your own latency and memory use instead of borrowing a throughput figure from another GPU.
 
-## GPU Passthrough for Containers
+If sharing the GPU with media transcoding, test an actual transcode and chat together while watching latency and VRAM. If media performance regresses, stop Ollama with `docker compose stop ollama` and reduce workload or move inference. Container CPU/RAM limits do not reserve video-engine or VRAM capacity. To revert to CPU, remove the `COMPOSE_FILE` line and recreate Ollama with `docker compose up -d --force-recreate ollama`.
 
-Ollama won't use your GPU without the NVIDIA container toolkit
-installed on the Docker host. On a Proxmox VM, this means:
+## Back up stopped state and rehearse recovery
 
-**1. Passthrough the GPU to the VM** — in the Proxmox UI or via CLI:
+The default WebUI database and uploads live together in `data/webui`. Copying the live SQLite file alone can miss consistent database state or its associated files. This small deployment uses a short maintenance window and archives **the whole project**, including both data directories, `.env`, selected image digests, and any GPU override. Model files make it larger, but preserve the downloaded artifact instead of depending on an unchanged registry tag.
+
+Create a saved browser conversation before the backup, then run:
 
 ```bash
-# Identify the GPU
-lspci | grep -i nvidia
-
-# Attach to VM (replace 101 with your VM ID)
-qm set 101 -hostpci0 01:00.0,pcie=1
+cd /opt/gntech/local-ai
+install -d -m 0700 /srv/backups/local-ai
+docker compose exec -T ollama ollama list > model-inventory.txt
+archive="/srv/backups/local-ai/local-ai-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
+(
+  set -e
+  umask 077
+  docker compose stop -t 60
+  trap 'docker compose start' EXIT
+  tar -czf "$archive" -C /opt/gntech/local-ai .
+  sha256sum "$archive" > "$archive.sha256"
+)
 ```
 
-**2. Install the NVIDIA container toolkit inside the VM:**
+If stop or archive creation fails, the command must be investigated; do not count a partial file as a backup. The exit trap attempts to restart services even when archiving fails. Verify `docker compose ps` and browser chat afterward. Transfer the archive **and checksum** to encrypted off-host backup storage with access independent of this server. The archive contains passwords' database records, chats, documents, and the session secret; a checksum detects corruption, not malicious replacement or disclosure.
+
+For a restore drill, use an empty sibling directory and CPU mode, so the rehearsal does not compete for the production GPU. In the commands below, set `archive` to the actual completed backup file. This copies confidential state; keep the rehearsal private and remove it after review.
 
 ```bash
-# Ubuntu/Debian
-curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey | \
-  sudo gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
-
-curl -s -L https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list | \
-  sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' | \
-  sudo tee /etc/apt/sources.list.d/nvidia-container-toolkit.list
-
-sudo apt update
-sudo apt install -y nvidia-container-toolkit
-
-# Configure Docker to use the NVIDIA runtime
-sudo nvidia-ctk runtime configure --runtime=docker
-sudo systemctl restart docker
+archive=/srv/backups/local-ai/REPLACE_WITH_YOUR_BACKUP.tar.gz
+sha256sum -c "$archive.sha256"
+# Run only if checksum verification succeeded.
+test ! -e /opt/gntech/local-ai-restore || { echo 'Restore directory exists'; exit 1; }
+install -d -m 0700 /opt/gntech/local-ai-restore
+tar -xzf "$archive" -C /opt/gntech/local-ai-restore
+cd /opt/gntech/local-ai-restore
+sed -i '/^COMPOSE_FILE=/d; s/^WEBUI_PORT=.*/WEBUI_PORT=3001/' .env
+docker compose -p ai-restore config --quiet
+docker compose -p ai-restore up -d
+curl --fail --silent --show-error http://127.0.0.1:3001/health
+docker compose -p ai-restore exec ollama ollama list
 ```
 
-**3. Verify GPU access from a container:**
+Use a second workstation tunnel, `ssh -N -L 3001:127.0.0.1:3001 ops@ai-server.example.net`, and open `http://127.0.0.1:3001`. Sign in with the backed-up account, open the saved conversation, and complete a new chat using the restored model. A health response or a listed tar archive does not establish recovery. The second CPU instance needs its own RAM/disk allowance; rehearse on another server if the production host lacks headroom.
+
+Stop the rehearsal after recording the result:
 
 ```bash
-docker run --rm --gpus all nvidia/cuda:12.4.1-base-ubuntu22.04 nvidia-smi
+cd /opt/gntech/local-ai-restore
+docker compose -p ai-restore down
 ```
 
-If you see GPU info output, you're ready. The Ollama container will
-automatically use the GPU when available.
+`down` does not delete the bind-mounted data. Retain or securely remove the confidential rehearsal copy according to your data policy. For disaster recovery, restore the same archive on a replacement host with Docker installed, retain the original secret and data, and repeat this application-level check before allowing access.
 
-**For AMD GPUs (ROCm):**
+## Update with a recovery point
 
-```yaml
-# In the ollama service, replace the device reservation with:
-    devices:
-      - /dev/kfd
-      - /dev/dri
-```
-
-AMD support is improving but NVIDIA remains the most reliable option for
-Ollama inference. If possible, use an NVIDIA card for less friction.
-
----
-
-## Model Management — Pull, Run, and Switch
-
-Ollama makes model management straightforward. The CLI operates inside
-the container or through the API.
-
-**Pull your first models:**
+Read both upstream release notes before changing `.env`. Open WebUI 0.13.5 includes a chat-history database migration; an older container must not simply be started against the migrated database. Take the stopped backup above, test the new versions on a restore copy, then change production's two image references deliberately and pull them:
 
 ```bash
-# Enter the container
-docker exec -it ollama bash
-
-# Pull models by parameter count and variant
-ollama pull llama3.2:3b          # Fast, lightweight (~2GB VRAM)
-ollama pull mistral:7b           # General purpose (~4.5GB VRAM)
-ollama pull qwen2.5-coder:7b     # Code generation
-ollama pull llama3.2:8b-instruct # Conversational
-ollama pull deepseek-r1:14b      # Reasoned output (~10GB VRAM)
-ollama pull qwen2.5:32b          # Heavy lifting (~20GB VRAM)
-```
-
-**Model sizing guide by VRAM:**
-
-| VRAM | Sweet Spot Models | Use Case |
-|------|-------------------|----------|
-| 6-8 GB | 3B-7B (llama3.2:3b, mistral:7b) | Chat, summarization, light coding |
-| 12 GB | 7B-13B (llama3.2:8b, qwen2.5-coder:14b) | Heavy coding, RAG pipelines |
-| 24 GB | 14B-32B (deepseek-r1:14b, qwen2.5:32b) | Reasoning, document analysis |
-| 48+ GB | 70B quantized (llama3.3:70b-Q4) | Enterprise-level inference |
-
-**List and remove models:**
-
-```bash
-docker exec ollama ollama list
-docker exec ollama ollama rm llama3.2:3b
-```
-
-**Via the API:**
-
-```bash
-# List models
-curl http://10.0.20.50:11434/api/tags
-
-# Pull a model
-curl -X POST http://10.0.20.50:11434/api/pull \
-  -d '{"name": "mistral:7b"}'
-
-# Chat completion
-curl -X POST http://10.0.20.50:11434/api/chat \
-  -d '{
-    "model": "mistral:7b",
-    "messages": [{"role": "user", "content": "Hello"}]
-  }'
-```
-
----
-
-## Open WebUI Configuration for Power Users
-
-After the first login (create your admin account via the signup flow),
-configure Open WebUI for homelab use.
-
-**RAG pipeline — enable document-aware chat:**
-
-1. Navigate to Admin Panel → Documents
-2. Upload PDFs, Word docs, or text files
-3. Open WebUI chunks and embeds them into Qdrant (MinIO or local
-   storage)
-4. In any chat, toggle "Use RAG" — the model answers from your
-   documents
-
-This turns your AI into a personal knowledge base that knows your
-infrastructure, configs, and documentation.
-
-**Web search integration with SearXNG:**
-
-If you run SearXNG (search at http://10.0.20.30:8888 as in this
-homelab), point Open WebUI to it:
-
-```yaml
-# Add to open-webui environment section
-    environment:
-      - ENABLE_WEB_SEARCH=true
-      - WEB_SEARCH_URL=http://10.0.20.30:8888/search
-      - WEB_SEARCH_RESULT_COUNT=5
-```
-
-The AI can now search the web for real-time information and incorporate
-results into answers — no API key required.
-
-**Multi-user isolation:**
-
-Enable workspace separation in Open WebUI settings:
-
-1. Settings → Users → Enable User Workspaces
-2. Each user gets their own chat history, RAG document pool, and model
-   preferences
-3. Admins can assign specific models to specific users
-
----
-
-## Securing and Exposing Your AI Stack
-
-Open WebUI listens on port 3000. For LAN access, that's fine. For remote
-access, you have two homelab-standard options.
-
-**Option 1: Cloudflare Tunnel (no open ports)**
-
-```yaml
-# cloudflared docker-compose service
-  cloudflared:
-    image: cloudflare/cloudflared:latest
-    container_name: cloudflared-ai
-    restart: unless-stopped
-    command: tunnel run
-    environment:
-      - TUNNEL_TOKEN=your-tunnel-token
-    networks:
-      - ai-net
-```
-
-Create the tunnel in Cloudflare Zero Trust Dashboard, point it at
-`http://open-webui:8080`, and you're accessible at
-`https://ai.yourdomain.com` with Cloudflare's WAF in front.
-
-**Option 2: Tailscale (private mesh)**
-
-```yaml
-# Sidecar fragment; merge into the existing services and networks.
-services:
-  tailscale:
-    image: tailscale/tailscale:latest
-    container_name: tailscale-ai
-    restart: unless-stopped
-    environment:
-      - TS_AUTH_KEY=tskey-your-auth-key
-      - TS_STATE_DIR=/var/lib/tailscale
-      - TS_HOSTNAME=ollama-ai
-      - TS_SERVE_PORT=8080
-    volumes:
-      - tailscale-state:/var/lib/tailscale
-      - /dev/net/tun:/dev/net/tun
-    cap_add:
-      - NET_ADMIN
-      - NET_RAW
-    networks:
-      - ai-net
-
-volumes:
-  tailscale-state:
-```
-
-With Tailscale Serve, `https://ollama-ai.tailnet-name.ts.net` resolves
-to your Open WebUI without any firewall rule changes.
-
-**Production hardening:**
-
-```bash
-# Never expose Ollama API port 11434 to the internet
-# Bind it to localhost only, or use an internal Docker network
-# Bad:   ports: "11434:11434" 
-# Good:  no ports — only internal network access
-
-# Run Open WebUI behind Traefik with Let's Encrypt for real TLS
-# Block direct port access with UFW
-ufw deny 3000
-ufw deny 11434
-```
-
----
-
-## Backup and Migration Strategy
-
-Your Ollama models are large files (4-40 GB each) stored under
-`/root/.ollama/models/`. Open WebUI data (chats, settings, RAG
-documents) lives separately. Back them up differently.
-
-**Backup script for AI data:**
-
-```bash
-#!/bin/bash
-# ai-backup.sh — backs up Ollama models + Open WebUI data
-
-BACKUP_PATH="/backups/ai-stack"
-DATE=$(date +%Y%m%d)
-OLLAMA_VOLUME="gntech_ollama-data"
-WEBUI_VOLUME="gntech_open-webui-data"
-
-mkdir -p "$BACKUP_PATH/$DATE"
-
-# Backup Ollama models (can be re-pulled, but saves bandwidth)
-docker run --rm \
-  -v ${OLLAMA_VOLUME}:/data \
-  -v ${BACKUP_PATH}/${DATE}:/backup \
-  alpine:latest \
-  tar czf /backup/ollama-models.tar.gz -C /data .
-
-# Backup Open WebUI data (chats, settings, RAG index)
-docker run --rm \
-  -v ${WEBUI_VOLUME}:/data \
-  -v ${BACKUP_PATH}/${DATE}:/backup \
-  alpine:latest \
-  tar czf /backup/open-webui-data.tar.gz -C /data .
-
-echo "AI stack backed up to ${BACKUP_PATH}/${DATE}"
-```
-
-**Restoring:**
-
-```bash
-# Restore Ollama
-docker run --rm \
-  -v ${OLLAMA_VOLUME}:/data \
-  -v ${BACKUP_PATH}/20260516:/backup \
-  alpine:latest \
-  tar xzf /backup/ollama-models.tar.gz -C /data
-
-# Restore Open WebUI
-docker run --rm \
-  -v ${WEBUI_VOLUME}:/data \
-  -v ${BACKUP_PATH}/20260516:/backup \
-  alpine:latest \
-  tar xzf /backup/open-webui-data.tar.gz -C /data
-```
-
-Schedule with a systemd timer (same pattern as the volume backup timer
-in the Docker volume management guide).
-
----
-
-## Practical Homelab AI Use Cases
-
-Once the stack is running, here's what it actually does:
-
-**Infrastructure assistant** — Feed it your Ansible playbooks, Docker
-Compose files, and Proxmox configs as RAG documents. Ask "how do I
-restore my PBS backup?" or "what's the VLAN config for my IoT network?"
-and get answers based on your own configs.
-
-**Code generation** — Qwen2.5-Coder or DeepSeek-Coder for writing
-scripts, Dockerfiles, and configuration snippets. Run it alongside your
-terminal as a coding companion.
-
-**Document analysis** — Drop PDFs (technical manuals, vendor docs) into
-Open WebUI and ask questions. The RAG pipeline retrieves relevant
-sections from 50+ page documents in seconds.
-
-**API integration** — Ollama's OpenAI-compatible API means any tool that
-works with OpenAI (LangChain, n8n, custom scripts) works with your local
-instance by changing the base URL. Point OpenClaw or other automation to
-`http://10.0.20.50:11434/v1` and use local models for tool calls.
-
----
-
-## Summary
-
-```bash
-# Quick reference — essential commands
-
-# Deploy the stack
-docker compose up -d
-
-# Pull a model
-docker exec ollama ollama pull mistral:7b
-
-# Check GPU usage
-docker exec ollama nvidia-smi
-
-# View logs
-docker compose logs -f ollama
-docker compose logs -f open-webui
-
-# Update containers
+cd /opt/gntech/local-ai
+# Edit OLLAMA_IMAGE and WEBUI_IMAGE in .env to reviewed release references.
+docker compose config --quiet
 docker compose pull
 docker compose up -d
-
-# Test the API
-curl http://localhost:11434/api/generate \
-  -d '{"model": "mistral:7b", "prompt": "Hello!"}'
+docker compose logs --tail=100 ollama open-webui
 ```
 
-**Key takeaways:**
+Resolve new release tags to their corresponding digests before treating the change as pinned. Repeat browser login, a completed response, saved history, and recreation checks. On failure, stop the new containers, preserve the failed state for diagnosis, and restore the pre-upgrade archive into a fresh directory with its old image references. Verify it privately before switching back. A container-only downgrade cannot undo a database migration.
 
-1. **Start with a 24GB GPU** — an RTX 3090 runs 7B-32B models and costs
-   less than six months of GPT-4 API usage.
-2. **Don't expose Ollama directly** — only Open WebUI needs external
-   access. The API port stays internal.
-3. **Model selection matters** — match model size to your VRAM and use
-   case. A 7B model tuned for your task outperforms a 70B model run at a
-   quantized 4-bit.
-4. **Back up the WebUI data, not the models** — models can be re-pulled.
-   Your chat history and RAG documents are the valuable part.
-5. **Integrate with your stack** — SearXNG for web search, Traefik for
-   TLS, Tailscale or Cloudflare for remote access. The AI stack fits
-   into your existing homelab infrastructure like any other service.
+## Diagnose the layer that failed
 
-Running AI locally isn't a science experiment anymore. It's a
-production-grade service that belongs in every homelab alongside DNS,
-monitoring, and media servers. Your data stays yours, the API is always
-available, and the models keep getting better.
+| Symptom | Check and interpretation |
+|---|---|
+| Workstation page unavailable | Check the SSH process, forwarding errors, and server-side `curl` to port 3000. A closed tunnel is independent of a working backend. |
+| WebUI starts but has no models | Run `ollama list`, then the in-container API probe. Check the saved Ollama URL in WebUI; downloading a model does not refresh every browser automatically. |
+| Pull fails | Review Ollama logs, DNS, registry reachability, and `df -h`. A failed download is not evidence of insufficient GPU memory. |
+| Process exits or restarts | Inspect `docker inspect "$(docker compose ps -aq ollama)" --format '{{.State.OOMKilled}}'` and service logs. The 8 GiB container RAM ceiling is separate from available VRAM. |
+| GPU request fails or uses CPU | Check host `nvidia-smi`, the active Compose files, device reservation, and Ollama logs. Recreate the container after correcting runtime configuration; do not add privileged mode. |
+| Login/history disappears after recreation | Check the effective bind-mount paths and original `.env`. A different working directory/project or a new empty data mount may look like a fresh installation. Do not create another admin over missing state before investigating. |
+| Environment edit has no visible effect | Inspect the corresponding saved admin setting. Do not assume that container recreation overwrites database configuration. |
+
+Keep the initial service small: one local model, no remote providers, no executable tools, and SSH access. Add document retrieval, SSO, or a public HTTPS gateway only as separate integrations with their own authorization and data-flow checks. A successful local chat is a useful foundation; it does not validate those additional paths.
+
+## Official references
+
+- [Ollama 0.40.19 release](https://github.com/ollama/ollama/releases/tag/v0.40.19), [versioned environment configuration](https://github.com/ollama/ollama/blob/v0.40.19/envconfig/config.go), [Docker deployment](https://docs.ollama.com/docker), and [local FAQ](https://docs.ollama.com/faq).
+- [Open WebUI 0.13.5 release and migration notes](https://github.com/open-webui/open-webui/releases/tag/v0.13.5), [versioned configuration](https://github.com/open-webui/open-webui/blob/v0.13.5/backend/open_webui/config.py), and [update/data guidance](https://docs.openwebui.com/getting-started/updating/).
+- [Docker port publishing and localhost caveat](https://docs.docker.com/engine/network/port-publishing/).
