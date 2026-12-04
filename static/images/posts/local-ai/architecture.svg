@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="650" viewBox="0 0 1100 650" role="img" aria-labelledby="title desc">
+<title id="title">Private local AI connection and storage</title><desc id="desc">Workstation browser uses SSH forwarding to loopback port 3000 on a Linux host. WebUI connects to Ollama on the project bridge at port 11434. Both persist separate bind-mounted directories. Ollama has no published host port. Outbound downloads are permitted.</desc>
+<defs><marker id="arrow" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10z" fill="#67e8f9"/></marker></defs>
+<rect width="1100" height="650" fill="#0f172a" rx="18"/>
+<g font-family="sans-serif" fill="#f8fafc"><text x="42" y="48" font-size="26" font-weight="bold">Private local AI: access and persistence</text>
+<rect x="35" y="80" width="275" height="165" fill="#1e293b" stroke="#94a3b8" rx="12"/>
+<text x="56" y="113" font-size="22">Administrator workstation</text><text x="56" y="150" font-size="19">Browser: 127.0.0.1:3000</text><text x="56" y="187" font-size="18">SSH local forward</text><text x="56" y="218" font-size="17">WebUI login still required</text>
+<rect x="375" y="80" width="690" height="525" fill="#17233a" stroke="#64748b" stroke-width="2" rx="12"/>
+<text x="395" y="113" font-size="22" font-weight="bold">Linux Docker host</text>
+<text x="395" y="145" font-size="18">Published only on 127.0.0.1:3000</text>
+<rect x="405" y="172" width="630" height="260" fill="#0f172a" stroke="#22d3ee" rx="12"/>
+<text x="425" y="203" font-size="19">Compose project bridge</text>
+<rect x="428" y="232" width="238" height="115" fill="#164e63" stroke="#67e8f9" rx="8"/>
+<text x="447" y="267" font-size="22">Open WebUI</text><text x="447" y="298" font-size="18">Container port 8080</text><text x="447" y="327" font-size="16">Authentication and chats</text>
+<rect x="783" y="232" width="227" height="115" fill="#164e63" stroke="#67e8f9" rx="8"/>
+<text x="801" y="267" font-size="22">Ollama</text><text x="801" y="298" font-size="18">ollama:11434</text><text x="801" y="327" font-size="16">Local inference API</text>
+<path d="M666 280 H778" stroke="#67e8f9" stroke-width="3" marker-end="url(#arrow)"/>
+<text x="681" y="265" font-size="15">HTTP</text>
+<text x="428" y="385" font-size="18">Ollama: no published host port</text><text x="428" y="414" font-size="17" fill="#cbd5e1">Bridge permits outbound image/model downloads</text>
+<rect x="428" y="488" width="238" height="80" fill="#334155" rx="8"/>
+<text x="447" y="520" font-size="19">data/webui</text><text x="447" y="548" font-size="16">Database, chats, uploads</text>
+<rect x="783" y="488" width="227" height="80" fill="#334155" rx="8"/>
+<text x="801" y="520" font-size="19">data/ollama</text><text x="801" y="548" font-size="16">Model files and state</text>
+<path d="M428 330 H415 V455 H547 V482 M1010 330 H1022 V455 H897 V482" fill="none" stroke="#67e8f9" stroke-width="3" stroke-dasharray="7 5" marker-end="url(#arrow)"/>
+<path d="M310 172 H360 V217 H548 V230" stroke="#67e8f9" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+<text x="319" y="157" font-size="15">SSH</text>
+<text x="42" y="625" font-size="17" fill="#cbd5e1">Example topology. Host administrators and containers on this bridge remain trusted.</text>
+</g></svg>
