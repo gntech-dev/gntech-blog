@@ -1,11 +1,11 @@
 ---
 title: "MeshCentral with Cloudflare Tunnel — Deploy, Enroll, and Verify"
-description: "Deploy MeshCentral with Docker Compose and Cloudflare Tunnel, create the first admin privately, configure certUrl, and verify agent and remote-control connections."
+description: "Deploy MeshCentral with Docker Compose and Cloudflare Tunnel, bootstrap an administrator privately, and choose a safe path for browser access and MeshAgent connections."
 date: 2026-10-31T12:00:00-04:00
 draft: false
 tags: [meshcentral, cloudflare, docker, remote-access, homelab, linux]
 keywords: [MeshCentral Cloudflare Tunnel, MeshCentral Docker Compose, MeshCentral certUrl, MeshAgent WebSocket]
-summary: "A practical Linux deployment with a loopback-only origin, private administrator bootstrap, persistent data, and separate checks for the browser, agents, and remote sessions."
+summary: "A practical Linux deployment with a loopback-only origin, private administrator bootstrap, persistent data, and an optional separate agent endpoint for operators who need Cloudflare Access on the browser console."
 cover:
   image: "/images/posts/meshcentral-cloudflare/cover.png"
   alt: "Editorial illustration of an administrator laptop and a small homelab server linked through a cloud to remote computers."
@@ -40,6 +40,39 @@ Both containers use **Linux host networking**. This is deliberate: the connector
 This walkthrough uses MeshCentral's own authentication and MFA. It assumes a **new hostname without an interactive Cloudflare Access application in front of it**. Tunnel transport alone does not add an identity policy.
 
 A normal MeshAgent cannot complete a browser's Access login page, CAPTCHA, or JavaScript challenge. An Access service token is not useful unless the particular client can send its required credentials. If your design requires Access/WARP, plan and test that client path separately; do not disable an existing access policy just to make an agent appear online. Avoid broad path-bypass recipes based only on a successful web login.
+
+If your design requires Access/WARP, plan and test that client path separately; do not disable an existing access policy just to make an agent appear online. Avoid broad path-bypass recipes based only on a successful web login.
+
+If your team requires Cloudflare Access in front of the **human console**, keep that browser route separate from the route used by installed MeshAgents. The configuration above intentionally uses one public hostname with MeshCentral authentication and MFA; keep it when that is the simpler fit. A separate agent-only listener is an optional design for environments where the console must also pass an identity-provider check.
+
+![The administrator reaches the console hostname through Cloudflare Access; MeshAgents use a separate agent-only hostname through Cloudflare Tunnel to a loopback-bound listener on the same MeshCentral service.](/images/posts/meshcentral-cloudflare/access-split.svg)
+
+In Cloudflare, add two published application routes to the same remotely managed tunnel:
+
+| Public hostname | Cloudflare Access | HTTP origin |
+|---|---|---|
+| `mesh.example.com` | Self-hosted application with an explicit operator `Allow` policy | `http://127.0.0.1:4430` |
+| `agents.example.com` | No interactive Access login on this hostname | `http://127.0.0.1:4443` |
+
+MeshCentral's supported [agent-only port settings](https://raw.githubusercontent.com/Ylianst/MeshCentral/master/meshcentral-config-schema.json) let the service listen separately for agents and advertise a public agent DNS name. Add these settings to the existing `settings` object, using a hostname in the same DNS zone as the console example:
+
+```json
+"agentPort": 4443,
+"agentPortBind": "127.0.0.1",
+"agentPortTls": false,
+"agentAliasPort": 443,
+"agentAliasDNS": "agents.example.com"
+```
+
+The agent listener remains on loopback and receives plain HTTP from `cloudflared`; TLS ends at Cloudflare's edge, just as it does for the console origin. The listener separation does not itself authenticate users or make a public hostname private. MeshCentral's agent identity and server-certificate checks still matter, and the browser console must retain MeshCentral authentication and MFA behind Cloudflare Access.
+
+**Do not publish this variant until all three checks pass on the selected MeshCentral release:**
+
+1. In Cloudflare, apply the identity-based `Allow` policy only to `mesh.example.com`. Confirm an unauthenticated browser is sent to Access and an authorized operator can sign in. Do not put an interactive Access application on `agents.example.com`; MeshAgents cannot complete an IdP web login or a browser challenge.
+2. Compare the SHA-384 leaf-certificate fingerprints returned for both public hostnames. MeshCentral must load the same public certificate hash that the agent sees. Its `certUrl` setting fetches the externally visible certificate; do not bypass an agent hash mismatch. If the hostnames present different certificate fingerprints or MeshCentral logs a different loaded hash, stop and keep the single-hostname design until you can serve a matching certificate.
+3. Use **Add Agent** from the protected console, inspect the generated install command and resulting agent configuration, and confirm the connection target is `agents.example.com` on public port 443. MeshCentral issue [#8202](https://github.com/Ylianst/MeshCentral/issues/8202), open against v1.2.6 when this was reviewed, reports that `agentAliasDNS` may not update generated installer and invitation links even when the installed agent uses the alias. Do not mass-deploy based on the setting alone.
+
+An agent hostname without Access is public through Cloudflare unless you add another restriction. If agents always leave through a small set of stable, trusted egress IPs, an IP-scoped Cloudflare Access Bypass can limit that hostname, but Cloudflare warns that Bypass disables Access enforcement and Access logging and does not recommend it for permanent access to internal applications. It is a poor fit for roaming laptops or changing residential addresses. Do not copy an IP list from another environment or use a broad `Everyone` bypass. If you cannot support a narrow and reliable policy, use the simpler single-hostname setup above and rely on MeshCentral's own login and MFA instead of adding a brittle exception.
 
 ## 2. Prepare the host and choose images
 

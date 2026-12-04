@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="610" viewBox="0 0 1200 610" role="img" aria-labelledby="title desc">
+<title id="title">Separate browser and MeshAgent paths through Cloudflare Tunnel</title>
+<desc id="desc">An administrator browser passes Cloudflare Access before reaching the MeshCentral web listener. MeshAgent devices use a separate agent-only hostname and loopback listener through the same outbound tunnel. Both listeners belong to one MeshCentral service.</desc>
+<defs>
+  <marker id="arrow" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto"><path d="M1 1 L11 6 L1 11 Z" fill="#66d9ef"/></marker>
+  <marker id="arrow2" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto"><path d="M1 1 L11 6 L1 11 Z" fill="#ffbd69"/></marker>
+  <style>
+    text{font-family:Inter,Arial,sans-serif;fill:#eef4ff}
+    .label{font-size:20px;font-weight:600}.small{font-size:16px;fill:#c7d2e6}.tiny{font-size:14px;fill:#aab8ce}
+    .box{fill:#172235;stroke:#64748b;stroke-width:2}.blue{stroke:#66d9ef}.amber{stroke:#ffbd69}
+  </style>
+</defs>
+<rect width="1200" height="610" rx="24" fill="#0d1421"/>
+<text x="48" y="54" font-size="28" font-weight="700">Two hostnames, one MeshCentral service</text>
+<text class="small" x="48" y="83">The browser requires identity login; the agent protocol cannot use an interactive Access page.</text>
+<rect class="box" x="44" y="134" width="190" height="105" rx="16"/>
+<text class="label" x="139" y="174" text-anchor="middle">Admin browser</text><text class="small" x="139" y="205" text-anchor="middle">console session</text>
+<rect class="box blue" x="320" y="134" width="220" height="105" rx="16"/>
+<text class="label" x="430" y="174" text-anchor="middle">Cloudflare Access</text><text class="small" x="430" y="205" text-anchor="middle">operator Allow policy</text>
+<rect class="box" x="640" y="134" width="200" height="105" rx="16"/>
+<text class="label" x="740" y="174" text-anchor="middle">Tunnel route</text><text class="small" x="740" y="205" text-anchor="middle">mesh.example.com</text>
+<path d="M235 186 H314" fill="none" stroke="#66d9ef" stroke-width="4" marker-end="url(#arrow)"/>
+<path d="M541 186 H634" fill="none" stroke="#66d9ef" stroke-width="4" marker-end="url(#arrow)"/>
+<rect class="box amber" x="44" y="348" width="190" height="105" rx="16"/>
+<text class="label" x="139" y="388" text-anchor="middle">MeshAgents</text><text class="small" x="139" y="419" text-anchor="middle">installed devices</text>
+<rect class="box amber" x="320" y="348" width="220" height="105" rx="16"/>
+<text class="label" x="430" y="388" text-anchor="middle">Agent hostname</text><text class="small" x="430" y="419" text-anchor="middle">agents.example.com</text>
+<rect class="box amber" x="640" y="348" width="200" height="105" rx="16"/>
+<text class="label" x="740" y="388" text-anchor="middle">Tunnel route</text><text class="small" x="740" y="419" text-anchor="middle">no interactive Access</text>
+<path d="M235 400 H314" fill="none" stroke="#ffbd69" stroke-width="4" marker-end="url(#arrow2)"/>
+<path d="M541 400 H634" fill="none" stroke="#ffbd69" stroke-width="4" marker-end="url(#arrow2)"/>
+<rect class="box" x="930" y="218" width="228" height="190" rx="18"/>
+<text class="label" x="1044" y="260" text-anchor="middle">MeshCentral</text>
+<text class="small" x="1044" y="297" text-anchor="middle">127.0.0.1:4430</text>
+<text class="small" x="1044" y="328" text-anchor="middle">web listener</text>
+<text class="small" x="1044" y="365" text-anchor="middle">127.0.0.1:4443</text>
+<text class="small" x="1044" y="393" text-anchor="middle">agent-only listener</text>
+<path d="M841 186 C884 186 882 265 923 265" fill="none" stroke="#66d9ef" stroke-width="4" marker-end="url(#arrow)"/>
+<path d="M841 400 C886 400 882 360 923 360" fill="none" stroke="#ffbd69" stroke-width="4" marker-end="url(#arrow2)"/>
+<text class="tiny" x="48" y="526">Both routes use outbound cloudflared connections. Loopback origins are reachable only from the server's network namespace.</text>
+<text class="tiny" x="48" y="552">Separate agent DNS, certificate identity, and generated installer targets must be verified before enrollment.</text>
+</svg>
