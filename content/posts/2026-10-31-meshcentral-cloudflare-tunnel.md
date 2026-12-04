@@ -22,9 +22,9 @@ There are two separate milestones: the login page loads, and an enrolled agent c
 | Area | Evidence and limits |
 |---|---|
 | Intended environment | A rootful Docker Engine on a Linux server with the Compose plugin; a remotely managed Cloudflare Tunnel. |
-| Preparation | Upstream Docker entrypoint/configuration schema and Cloudflare documentation reviewed on October 31, 2026. Ten Bash blocks pass syntax checks; JSON parses, selected schema names/types/ranges check out, and embedded Compose YAML parses. These are static checks, not full schema or runtime validation. |
-| Runtime | No Cloudflare account, public tunnel, first-admin registration, or real device enrollment was exercised during preparation. |
-| Required validation | Verify origin binding, administrator MFA, certificate discovery, agent reconnection, remote sessions, and an isolated recovery on the selected versions. |
+| Preparation | The original Compose workflow received static syntax and configuration checks. MeshCentral’s current configuration schema, its open `agentAliasDNS` installer-link issue, and current Cloudflare Access/WebSocket guidance were reviewed on December 4, 2026. The split-hostname option below is guidance to validate against the exact selected release, not a runtime-tested recipe. |
+| Runtime | No Cloudflare account, public tunnel, first-admin registration, or real device enrollment was exercised for this combined Compose setup. Earlier portal-login observations do not verify a separate agent hostname or an enrolled agent. |
+| Required validation | Verify origin binding, administrator MFA, certificate discovery and equality across hostnames, generated installer targets, agent reconnection, remote sessions, Access policy behavior, and isolated recovery on the selected versions. |
 
 ## 1. Understand the connection path
 
@@ -40,8 +40,6 @@ Both containers use **Linux host networking**. This is deliberate: the connector
 This walkthrough uses MeshCentral's own authentication and MFA. It assumes a **new hostname without an interactive Cloudflare Access application in front of it**. Tunnel transport alone does not add an identity policy.
 
 A normal MeshAgent cannot complete a browser's Access login page, CAPTCHA, or JavaScript challenge. An Access service token is not useful unless the particular client can send its required credentials. If your design requires Access/WARP, plan and test that client path separately; do not disable an existing access policy just to make an agent appear online. Avoid broad path-bypass recipes based only on a successful web login.
-
-If your design requires Access/WARP, plan and test that client path separately; do not disable an existing access policy just to make an agent appear online. Avoid broad path-bypass recipes based only on a successful web login.
 
 If your team requires Cloudflare Access in front of the **human console**, keep that browser route separate from the route used by installed MeshAgents. The configuration above intentionally uses one public hostname with MeshCentral authentication and MFA; keep it when that is the simpler fit. A separate agent-only listener is an optional design for environments where the console must also pass an identity-provider check.
 
