@@ -303,7 +303,7 @@ Verify these separately:
 From a Windows endpoint, first check whether the public hostname accepts a TCP connection on port 443:
 
 ```powershell
-Test-NetConnection -ComputerName mesh.example.com -Port 443 -InformationLevel Detailed
+Test-NetConnection mesh.example.com -Port 443
 ```
 
 A `TcpTestSucceeded: True` result confirms TCP reachability to the reported remote address and port. If Cloudflare proxies the hostname, that address is an edge address; the result does not prove the tunnel reached MeshCentral. It also does not test the agent's TLS certificate identity, the WebSocket upgrade, MeshCentral enrollment, or a control session. MeshAgent uses a secure WebSocket URL such as `wss://mesh.example.com:443/agent.ashx`; a browser or ordinary HTTP `HEAD` request to that path is not an agent health check. Use the live device status and the separate session checks below. See Microsoft's [Test-NetConnection documentation](https://learn.microsoft.com/en-us/powershell/module/nettcpip/test-netconnection) and the [MeshAgent connection format](https://github.com/Ylianst/MeshAgent#meshagent).
