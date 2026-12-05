@@ -300,6 +300,14 @@ Verify these separately:
 | Remote desktop | The authorized session opens; consent, display, and input behave as expected for that OS. |
 | Reconnection | The agent returns after a controlled connector/server restart, and a **new** remote session works. |
 
+From a Windows endpoint, first check whether the public hostname accepts a TCP connection on port 443:
+
+```powershell
+Test-NetConnection -ComputerName mesh.example.com -Port 443 -InformationLevel Detailed
+```
+
+A `TcpTestSucceeded: True` result confirms TCP reachability to the reported remote address and port. If Cloudflare proxies the hostname, that address is an edge address; the result does not prove the tunnel reached MeshCentral. It also does not test the agent's TLS certificate identity, the WebSocket upgrade, MeshCentral enrollment, or a control session. MeshAgent uses a secure WebSocket URL such as `wss://mesh.example.com:443/agent.ashx`; a browser or ordinary HTTP `HEAD` request to that path is not an agent health check. Use the live device status and the separate session checks below. See Microsoft's [Test-NetConnection documentation](https://learn.microsoft.com/en-us/powershell/module/nettcpip/test-netconnection) and the [MeshAgent connection format](https://github.com/Ylianst/MeshAgent#meshagent).
+
 Test from outside the server's LAN as well. A browser reaching the login page is not a substitute for any of these checks. Cloudflare may close WebSocket sessions during edge maintenance; `agentPong` supplies periodic server traffic but does not guarantee uninterrupted sessions. See [Cloudflare's WebSocket behavior](https://developers.cloudflare.com/network/websockets/).
 
 ## Troubleshooting by symptom
